@@ -532,8 +532,14 @@ def ask_confirm(parent: tk.Tk, title: str, message: str) -> bool:
 
     Корень приложения скрыт, и messagebox с ним родителем открывается за
     другими окнами — поэтому родитель временный topmost-Toplevel.
+    На Mac родителя не передаём: с -parent Tk делает из messagebox sheet
+    к окну, а у скрытого окна sheet не показывается — runModal висел бы
+    невидимым и блокировал главный цикл. Без -parent это обычный
+    app-modal алерт.
     """
     from tkinter import messagebox
+    if config.IS_MAC:
+        return messagebox.askyesno(title, message, icon="warning", default="no")
     holder = tk.Toplevel(parent)
     holder.withdraw()
     holder.attributes("-topmost", True)

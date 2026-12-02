@@ -192,7 +192,8 @@ class App:
         self._quitting: bool = False  # после _on_quit новые записи не стартуют
         # ProcessControl идущих пайплайнов: на выходе их worker'ы надо убить —
         # замороженный паузой worker иначе переживёт приложение и будет держать VRAM.
-        self._pipeline_controls: set = set()
+        # Значение — job_id: удаление из трея пропускает задания с живым пайплайном.
+        self._pipeline_controls: dict = {}
         # На Mac: PyObjC callbacks не могут безопасно вызывать tkinter напрямую.
         # Все tkinter-операции передаём через эту очередь и выполняем в main loop.
         self._mac_queue: queue.SimpleQueue = queue.SimpleQueue()
@@ -722,7 +723,7 @@ class App:
         title = row["title"] if row else "Встреча"
 
         control = ProcessControl()
-        self._pipeline_controls.add(control)
+        self._pipeline_controls[control] = job_id
         modal = ProcessingStatusWindow(self._root, title, schedule_fn=self._schedule,
                                        control=control)
         modal.show()
@@ -739,7 +740,7 @@ class App:
                 log.error("job %d error: %s", job_id, e, exc_info=True)
                 modal.update("error", str(e)[:60])
             finally:
-                self._pipeline_controls.discard(control)
+                self._pipeline_controls.pop(control, None)
                 modal.close()
                 self._schedule(self._refresh_tray_jobs)
 
@@ -850,7 +851,10 @@ class App:
                 return
             log_action("tray_delete_job_confirm", job_id=job_id, title=title)
             with get_conn() as conn:
-                self._delete_job_files(conn, job_id)
+                # Пока висел вопрос, задание могли запустить в обработку —
+                # удалять папку из-под работающего worker'а нельзя.
+                if self._still_deletable(conn, [job_id]):
+                    self._delete_job_files(conn, job_id)
             self._refresh_tray_jobs()
 
         self._schedule(show)
@@ -862,6 +866,7 @@ class App:
                 job_ids = [
                     r["id"] for r in conn.execute(
                         "SELECT id FROM jobs WHERE status IN ('pending', 'transcribed', 'analyzed')"
+                        " AND dismissed = 0"
                     ).fetchall()
                 ]
             if not job_ids:
@@ -876,11 +881,32 @@ class App:
                 return
             log_action("tray_delete_all_pending_confirm", count=len(job_ids))
             with get_conn() as conn:
-                for job_id in job_ids:
+                for job_id in self._still_deletable(conn, job_ids):
                     self._delete_job_files(conn, job_id)
             self._refresh_tray_jobs()
 
         self._schedule(show)
+
+    def _still_deletable(self, conn, job_ids: list[int]) -> list[int]:
+        """Те из job_ids, что всё ещё не в обработке; остальные — в лог.
+
+        Статуса мало: на этапах анализа и follow-up он остаётся
+        transcribed/analyzed, поэтому отсекаем и задания с живым пайплайном.
+        """
+        running = set(self._pipeline_controls.values())
+        marks = ",".join("?" * len(job_ids))
+        alive = [
+            r["id"] for r in conn.execute(
+                f"SELECT id FROM jobs WHERE id IN ({marks})"
+                " AND status IN ('pending', 'transcribed', 'analyzed')",
+                job_ids,
+            ).fetchall()
+            if r["id"] not in running
+        ]
+        skipped = sorted(set(job_ids) - set(alive))
+        if skipped:
+            log.warning("удаление пропущено, задания ушли в обработку или исчезли: %s", skipped)
+        return alive
 
     def _on_dismiss_job(self, job_id: int) -> None:
         """Скрывает задание из «Необработанных» — устанавливает dismissed=1."""
