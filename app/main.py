@@ -165,6 +165,7 @@ from app.extension.native_host import BRIDGE_HOST, BRIDGE_PORT
 from app.ui import notifications, tray as tray_module, dialogs
 from app.ui.spectrum import SpectrumWidget
 from app.ui.status_window import ProcessingStatusWindow
+from app.ui.user_actions import log_action
 
 
 # Интервал heartbeat'а: раз в 5 минут — достаточно, чтобы датировать смерть
@@ -828,22 +829,58 @@ class App:
         conn.execute("DELETE FROM sessions WHERE id=?", (row["session_id"],))
 
     def _on_delete_job(self, job_id: int) -> None:
-        """Удаляет необработанное задание и все его файлы."""
-        with get_conn() as conn:
-            self._delete_job_files(conn, job_id)
-        self._refresh_tray_jobs()
+        """Удаляет необработанное задание и все его файлы — после подтверждения."""
+        def show():
+            with get_conn() as conn:
+                row = conn.execute(
+                    """SELECT s.title FROM jobs j JOIN sessions s ON s.id = j.session_id
+                       WHERE j.id=?""",
+                    (job_id,),
+                ).fetchone()
+            if not row:
+                return
+            title = row["title"] or f"задание {job_id}"
+            if not dialogs.ask_confirm(
+                self._root,
+                "Удалить совещание",
+                f'Удалить совещание "{title}"?\n'
+                "Аудио, транскрипция и документы будут удалены безвозвратно.",
+            ):
+                log_action("tray_delete_job_cancel", job_id=job_id)
+                return
+            log_action("tray_delete_job_confirm", job_id=job_id, title=title)
+            with get_conn() as conn:
+                self._delete_job_files(conn, job_id)
+            self._refresh_tray_jobs()
+
+        self._schedule(show)
 
     def _on_delete_all_pending(self) -> None:
-        """Удаляет все необработанные задания и их файлы."""
-        with get_conn() as conn:
-            job_ids = [
-                r["id"] for r in conn.execute(
-                    "SELECT id FROM jobs WHERE status IN ('pending', 'transcribed', 'analyzed')"
-                ).fetchall()
-            ]
-            for job_id in job_ids:
-                self._delete_job_files(conn, job_id)
-        self._refresh_tray_jobs()
+        """Удаляет все необработанные задания и их файлы — после подтверждения."""
+        def show():
+            with get_conn() as conn:
+                job_ids = [
+                    r["id"] for r in conn.execute(
+                        "SELECT id FROM jobs WHERE status IN ('pending', 'transcribed', 'analyzed')"
+                    ).fetchall()
+                ]
+            if not job_ids:
+                return
+            if not dialogs.ask_confirm(
+                self._root,
+                "Удалить все необработанные",
+                f"Удалить все необработанные совещания ({len(job_ids)} шт.)?\n"
+                "Аудио, транскрипции и документы будут удалены безвозвратно.",
+            ):
+                log_action("tray_delete_all_pending_cancel", count=len(job_ids))
+                return
+            log_action("tray_delete_all_pending_confirm", count=len(job_ids))
+            with get_conn() as conn:
+                for job_id in job_ids:
+                    self._delete_job_files(conn, job_id)
+            self._refresh_tray_jobs()
+
+        self._schedule(show)
 
     def _on_dismiss_job(self, job_id: int) -> None:
         """Скрывает задание из «Необработанных» — устанавливает dismissed=1."""

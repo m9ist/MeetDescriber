@@ -527,6 +527,24 @@ def ask_edit_meeting_info(
     return {"title": d.title_value, "agenda": d.agenda_value}
 
 
+def ask_confirm(parent: tk.Tk, title: str, message: str) -> bool:
+    """Да/Нет с фокусом на «Нет». Вызывать из главного потока Tk.
+
+    Корень приложения скрыт, и messagebox с ним родителем открывается за
+    другими окнами — поэтому родитель временный topmost-Toplevel.
+    """
+    from tkinter import messagebox
+    holder = tk.Toplevel(parent)
+    holder.withdraw()
+    holder.attributes("-topmost", True)
+    try:
+        return messagebox.askyesno(
+            title, message, icon="warning", default="no", parent=holder,
+        )
+    finally:
+        holder.destroy()
+
+
 def ask_meeting_info(parent: tk.Tk, default_title: str = "") -> Optional[dict]:
     """
     Показывает диалог и возвращает dict или None если отменено.
