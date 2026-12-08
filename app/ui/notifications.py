@@ -150,6 +150,52 @@ def _show_mic_drift(drift_sec: float) -> None:
     _schedule(_auto_dismiss, 8000)
 
 
+# ── Алерт: микрофон не пишется ───────────────────────────────────────────────
+
+def mic_problem(text: str) -> None:
+    """Toast «Микрофон не записывается». Вызывается из audio_capture (любой поток),
+    когда mic не найден, не открылся или замолчал посреди записи."""
+    _schedule(lambda: _show_mic_problem(text))
+
+
+def _show_mic_problem(text: str) -> None:
+    win = tk.Toplevel(_root)
+    win.title("")
+    win.resizable(False, False)
+    win.attributes("-topmost", True)
+    win.overrideredirect(True)
+
+    frame = tk.Frame(win, bg="#3a1f1f", padx=14, pady=10)
+    frame.pack(fill="both", expand=True)
+
+    tk.Label(
+        frame, text="⚠ Микрофон не записывается",
+        bg="#3a1f1f", fg="#ff8888",
+        font=(config.UI_FONT, 11, "bold"),
+        anchor="w",
+    ).pack(fill="x")
+
+    tk.Label(
+        frame, text=text,
+        bg="#3a1f1f", fg="#cc9999",
+        font=(config.UI_FONT, 9),
+        anchor="w", justify="left", wraplength=290,
+    ).pack(fill="x", pady=(4, 0))
+
+    # Высота — по содержимому: тексты разной длины, фиксированная обрезала хвост
+    win.update_idletasks()
+    _position_bottom_right(win, w=320, h=max(80, win.winfo_reqheight()), offset_y=130)
+
+    def _auto_dismiss():
+        try:
+            if win.winfo_exists():
+                win.destroy()
+        except tk.TclError:
+            pass
+    # Дольше, чем дрейф: тут нужно действие пользователя
+    _schedule(_auto_dismiss, 15000)
+
+
 # ── Обработать сейчас? ───────────────────────────────────────────────────────
 
 def process_now(

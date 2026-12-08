@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import struct
 import threading
+import time
 import wave
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -33,6 +34,60 @@ OnError = Callable[[Exception], None]
 # В норме diff ~ 0.2-0.3 сек; при mic-stuck — 50-120 сек.
 DRIFT_WARN_THRESHOLD_SEC = 5.0
 DRIFT_WARN_COOLDOWN_SEC = 60.0   # throttling, чтобы не спамить
+
+# Сколько секунд mic может молчать (нет кадров или цифровая тишина), прежде чем
+# предупредить пользователя. Порог RMS ниже любого живого шума: у AirPods в
+# тихой комнате RMS ~17-115, а 0 даёт только выключенный/отвалившийся mic.
+MIC_SILENT_WARN_SEC = 60.0
+MIC_SILENT_RMS = 1.0
+# Провал в данных mic длиннее этого дополняется тишиной (сек). Обычный разброс
+# времени захвата между блоками ~0.02 с — порог с большим запасом.
+MIC_GAP_PAD_SEC = 0.25
+
+# Сколько mic-стримов sounddevice сейчас открыто (Mac). stop() ждёт поток захвата
+# 10 с, а его finally может идти дольше — тогда следующая запись стартует, пока
+# mic прошлой ещё открыт, и Pa_Terminate под ним — undefined behavior.
+_live_mic_streams = 0
+_live_mic_lock = threading.Lock()
+
+
+def _refresh_portaudio(sd, log) -> None:
+    """Переинициализирует PortAudio, чтобы увидеть переподключённые устройства.
+
+    PortAudio читает список устройств один раз при инициализации. Приложение
+    живёт днями: после переподключения AirPods/USB-микрофона старый индекс
+    указывает на мёртвое устройство → InputStream падает с -9986 и запись идёт
+    без микрофона. Любой сбой здесь не должен ронять запись — в худшем случае
+    остаёмся со старым списком устройств.
+
+    Безопасно, только пока sounddevice в процессе трогает лишь захват на Mac
+    (list_audio_sources() сейчас не вызывается): Pa_Terminate параллельно с
+    любым другим обращением к PortAudio — undefined behavior.
+    """
+    with _live_mic_lock:
+        if _live_mic_streams:
+            log.warning("PortAudio не переинициализирую: ещё открыт mic прошлой записи")
+            return
+        alive = False
+        try:
+            if sd._initialized:
+                sd._terminate()
+        except Exception:
+            log.warning("Pa_Terminate не удался", exc_info=True)
+            # sounddevice не уменьшает _initialized, если Pa_Terminate бросил, а
+            # PortAudio мог уже закрыться. Проверяем вживую: живой — остаёмся со
+            # старым списком (лишний Pa_Initialize навсегда сломал бы refresh:
+            # refcount 2, terminate больше не закрывал бы PortAudio).
+            try:
+                sd.query_devices()
+                alive = True
+            except Exception:
+                alive = False
+        if not alive:
+            try:
+                sd._initialize()
+            except Exception:
+                log.warning("Pa_Initialize не удался", exc_info=True)
 
 # Сколько ждать выхода lb-reader'а из loopback_stream.read() перед закрытием стрима.
 # PortAudio блокирует read() пока в системе тишина, поэтому ждать приходится не
@@ -69,6 +124,10 @@ class AudioCapture:
         # USB-драйвер сваливается в throttling.
         self.on_drift_warning: Optional[Callable[[float], None]] = None
         self._last_drift_warn_t: float = 0.0  # для throttling уведомлений
+        # on_mic_problem(text): микрофон не пишется (не найден / не открылся /
+        # замолчал). Каждый вид проблемы — не больше одного раза за запись.
+        self.on_mic_problem: Optional[Callable[[str], None]] = None
+        self._mic_problems_reported: set[str] = set()
 
         self._recording = False
         self._audio_active = False
@@ -94,6 +153,7 @@ class AudioCapture:
         self._recording = True
         self._audio_active = False
         self._chunk_index = 0
+        self._mic_problems_reported.clear()
         self._thread = threading.Thread(
             target=self._capture_loop,
             args=(device_index,),
@@ -134,6 +194,20 @@ class AudioCapture:
     @property
     def is_recording(self) -> bool:
         return self._recording
+
+    def _report_mic_problem(self, kind: str, text: str) -> None:
+        """Сообщает о проблеме с микрофоном — один раз на `kind` за запись."""
+        import logging
+        log = logging.getLogger(__name__)
+        if kind in self._mic_problems_reported:
+            return
+        self._mic_problems_reported.add(kind)
+        log.warning("mic problem [%s]: %s", kind, text)
+        if self.on_mic_problem:
+            try:
+                self.on_mic_problem(text)
+            except Exception:
+                log.exception("on_mic_problem callback failed")
 
     def _capture_loop(self, device_index: Optional[int]) -> None:
         try:
@@ -439,27 +513,55 @@ class AudioCapture:
                 "audiotee бинарь (bash create_mac_app.sh)."
             )
 
-        devices = sd.query_devices()
-
         self._rate = 48000
         self._channels = 2
         frames_per_chunk = int(self._rate * config.CHUNK_DURATION_SEC)
         tap_sample_size = 2 * self._channels  # bytes на фрейм
 
-        # Микрофон: дефолтный системный input
-        mic_idx, mic_channels = self._find_mac_mic(devices)
+        # Микрофон: дефолтный системный input. Без PortAudio системный звук всё
+        # равно пишется — сбой здесь не должен ронять запись.
+        try:
+            _refresh_portaudio(sd, log)
+            devices = sd.query_devices()
+            mic_idx, mic_channels = self._find_mac_mic(devices)
+        except Exception:
+            log.exception("список аудиоустройств недоступен")
+            mic_idx, mic_channels = None, 1
+            self._report_mic_problem(
+                "devices_failed",
+                "Не удалось получить список аудиоустройств — пишется только звук "
+                "собеседников. Перезапусти приложение.",
+            )
+        mic_name = devices[mic_idx]["name"] if mic_idx is not None else ""
         if mic_idx is not None:
-            log.info("mic: [%d] %s (%dch)", mic_idx, devices[mic_idx]["name"], mic_channels)
-        else:
+            log.info("mic: [%d] %s (%dch)", mic_idx, mic_name, mic_channels)
+        elif "devices_failed" not in self._mic_problems_reported:
             log.warning("mic не найден — записываем только системный звук")
+            self._report_mic_problem(
+                "not_found",
+                "В системе нет микрофона — пишется только звук собеседников.",
+            )
         log.info("system audio: Core Audio Tap @ %dHz, %dch", self._rate, self._channels)
 
         mc_sample_size = 2 * mic_channels
         tap_buf = bytearray()
         mc_buf = bytearray()
         buf_lock = threading.Lock()
+        # Детект молчащего mic: когда последний раз пришли кадры и сколько
+        # секунд подряд в них цифровая тишина.
+        mc_last_t = time.monotonic()
+        mc_silent_sec = 0.0
+        # Ожидаемое время захвата (PortAudio ADC time) следующего блока mic и
+        # сколько байт тишины-дополнения лежит в mc_buf (не считать их «тишиной mic»)
+        mc_next_adc = 0.0
+        mc_pad_pending = 0
+        # Когда последний раз пришёл tap: если молчат оба — это не отвал mic, а
+        # общий стоп процесса (например, GIL держит in-process mlx-whisper).
+        tap_last_t = time.monotonic()
 
         def tap_on_frame(raw: bytes) -> None:
+            nonlocal tap_last_t
+            tap_last_t = time.monotonic()
             with buf_lock:
                 tap_buf.extend(raw)
             # Без микрофона спектр кормится только tap'ом
@@ -472,32 +574,75 @@ class AudioCapture:
                 self.on_error(exc)
 
         def mc_callback(indata, frames, time_info, status):
+            nonlocal mc_last_t, mc_next_adc, mc_pad_pending
             if not self._recording:
                 raise sd.CallbackStop()
+            if mic_idx is None:
+                # Mic признан отвалившимся и запись перешла на один tap — если он
+                # вдруг ожил, его кадры уже не совпадут по времени с tap'ом.
+                return
+            mc_last_t = time.monotonic()
+            # Провал в данных mic (Bluetooth замер, callback не успел — CoreAudio
+            # такие кадры выбрасывает): по времени захвата видно, сколько звука
+            # пропало. Дополняем mic тишиной на это время — иначе tap, накопленный
+            # за провал, навсегда сдвигается относительно mic до конца записи.
+            adc = time_info.inputBufferAdcTime
+            gap = adc - mc_next_adc if (mc_next_adc and adc) else 0.0
+            mc_next_adc = adc + frames / self._rate
             raw = indata.tobytes()
             tap_peek_size = frames * tap_sample_size
+            pad_frames = 0
             with buf_lock:
+                if gap > MIC_GAP_PAD_SEC:
+                    # Не больше, чем tap реально ушёл вперёд: если стоял весь
+                    # процесс (GIL), tap тоже потерял звук и догонять нечего; битая
+                    # метка времени не раздует буфер до гигабайтов.
+                    surplus = len(tap_buf) // tap_sample_size - len(mc_buf) // mc_sample_size
+                    pad_frames = max(0, min(int(gap * self._rate), surplus))
+                    mc_buf.extend(bytes(pad_frames * mc_sample_size))
+                    mc_pad_pending += pad_frames * mc_sample_size
                 mc_buf.extend(raw)
                 tap_peek = bytes(tap_buf[-tap_peek_size:]) if len(tap_buf) >= tap_peek_size else None
             if self.on_audio_frame:
                 # Спектр показывает микс tap + mic в формате tap (stereo); пока tap пуст — только mic
                 self.on_audio_frame(_mix_audio(tap_peek or b"", raw, self._channels, mic_channels))
+            if gap > MIC_GAP_PAD_SEC:
+                log.warning("mic: провал %.2fс — дополнил тишиной %.2fс для синхронизации с tap",
+                            gap, pad_frames / self._rate)
 
-        def flush_chunk():
+        def flush_chunk(final: bool = False):
             """Снимает накопленное и микширует mic + tap."""
+            nonlocal mc_silent_sec, mc_pad_pending
+            mc_pad_bytes = 0
             with buf_lock:
                 if mic_idx is not None:
-                    mc_data = bytes(mc_buf)
-                    mc_buf.clear()
+                    # Не больше одного чанка за раз: после дополнения тишиной
+                    # mc_buf может держать минуту — один огромный чанк надолго
+                    # заберёт GIL в pure-python _mix_audio.
+                    mc_take = len(mc_buf) if final else min(
+                        len(mc_buf), frames_per_chunk * mc_sample_size)
+                    mc_data = bytes(mc_buf[:mc_take])
+                    del mc_buf[:mc_take]
+                    mc_pad_bytes = min(mc_pad_pending, len(mc_data))
+                    mc_pad_pending -= mc_pad_bytes
                     mc_frames = len(mc_data) // mc_sample_size
-                    # Tap обрезается до длительности микрофона — иначе дрейф
-                    tap_take = mc_frames * tap_sample_size
+                    # Tap обрезается до длительности микрофона — иначе дрейф.
+                    # На финале забираем весь tap: если mic замолчал меньше чем
+                    # за MIC_SILENT_WARN_SEC до stop, хвост собеседников иначе
+                    # потеряется (_mix_audio дополнит mic тишиной).
+                    tap_take = len(tap_buf) if final else mc_frames * tap_sample_size
                     tap_data = bytes(tap_buf[:tap_take])
                     del tap_buf[:tap_take]
                 else:
-                    tap_data = bytes(tap_buf)
-                    tap_buf.clear()
+                    # Не больше одного чанка за раз: после отвала mic в tap_buf
+                    # копится хвост за всё время ожидания — режем его на чанки.
+                    tap_take = len(tap_buf) if final else frames_per_chunk * tap_sample_size
+                    tap_data = bytes(tap_buf[:tap_take])
+                    del tap_buf[:tap_take]
                     mc_data = b""
+                    # Callback, проскочивший проверку mic_idx в момент переключения
+                    mc_buf.clear()
+                    mc_pad_pending = 0
             if mc_data:
                 mixed = _mix_audio(tap_data, mc_data, self._channels, mic_channels)
             else:
@@ -516,6 +661,20 @@ class AudioCapture:
                         "System Audio Recording — должно быть разрешение MeetDescriber.",
                         tap_rms,
                     )
+                # Mic отдаёт кадры, но в них цифровая тишина — выключен в системе
+                # или отвалился так, что CoreAudio шлёт нули.
+                # Тишину, которой мы сами дополнили провал, не считаем.
+                if mc_data:
+                    if mc_rms < MIC_SILENT_RMS:
+                        mc_silent_sec += (len(mc_data) - mc_pad_bytes) / mc_sample_size / self._rate
+                    else:
+                        mc_silent_sec = 0.0
+                    if mc_silent_sec >= MIC_SILENT_WARN_SEC:
+                        self._report_mic_problem(
+                            "silent",
+                            f"Больше минуты от «{mic_name}» нет звука. Проверь, не "
+                            f"выключен ли микрофон и есть ли у приложения доступ к нему.",
+                        )
                 self._process_chunk(mixed)
 
         # Core Audio Tap для системного звука
@@ -527,6 +686,7 @@ class AudioCapture:
         tap.on_frame = tap_on_frame
         tap.on_error = tap_on_error
 
+        global _live_mic_streams
         mic_stream = None
         if mic_idx is not None:
             try:
@@ -534,19 +694,58 @@ class AudioCapture:
                     device=mic_idx, channels=mic_channels, samplerate=self._rate,
                     dtype="int16", blocksize=1024, callback=mc_callback,
                 )
+                with _live_mic_lock:
+                    _live_mic_streams += 1
             except Exception as e:
-                log.warning("mic stream failed at %dHz: %s — only system audio", self._rate, e)
+                log.warning("mic stream failed at %dHz: %s — only system audio",
+                            self._rate, e, exc_info=True)
                 mic_stream = None
                 mic_idx = None
+                self._report_mic_problem(
+                    "open_failed",
+                    f"Не удалось открыть «{mic_name}» — пишется только звук "
+                    f"собеседников. Переподключи микрофон и перезапусти запись.",
+                )
 
         try:
             tap.start(include_pids=None)  # Тапаем все процессы (можно указать PID Chrome)
             if mic_stream:
                 mic_stream.start()
+                mc_last_t = time.monotonic()
 
             # Тайминг ведёт mic (если есть), иначе tap
+            mic_dead_ticks = 0
             while self._recording:
                 threading.Event().wait(0.1)
+                # Mic перестал отдавать кадры (AirPods отключились посреди записи).
+                # Тайминг вёл mic — без перехода на tap чанки перестали бы
+                # сохраняться, а звук собеседников копился бы и терялся при stop.
+                # Условие должно держаться ~1 с подряд: после общего стопа процесса
+                # tap-reader может проснуться раньше mic-callback'а — это гонка
+                # пробуждения, а не отвал mic.
+                now = time.monotonic()
+                if (mic_idx is not None and now - mc_last_t > MIC_SILENT_WARN_SEC
+                        and now - tap_last_t < 5.0):
+                    mic_dead_ticks += 1
+                else:
+                    mic_dead_ticks = 0
+                if mic_dead_ticks >= 10:
+                    log.warning("mic не отдаёт кадры %.0fс — переключаюсь на один системный звук",
+                                now - mc_last_t)
+                    # Остаток mic + соответствующий ему tap, чанками
+                    while True:
+                        with buf_lock:
+                            mc_left = len(mc_buf)
+                        if not mc_left:
+                            break
+                        flush_chunk()
+                    mic_idx = None  # дальше tap ведёт тайминг и кормит спектр
+                    self._report_mic_problem(
+                        "no_frames",
+                        f"Больше минуты от «{mic_name}» не приходит звук — похоже, "
+                        f"микрофон отключился. Дальше пишется только звук собеседников; "
+                        f"перезапусти запись, чтобы вернуть микрофон.",
+                    )
                 with buf_lock:
                     if mic_idx is not None:
                         frames_have = len(mc_buf) // mc_sample_size
@@ -556,15 +755,20 @@ class AudioCapture:
                     flush_chunk()
 
             # Финальный сброс при остановке (может быть < chunk_duration)
-            flush_chunk()
+            flush_chunk(final=True)
         finally:
-            tap.stop()
+            # Mic закрываем до tap.stop() (тот может идти ~7 с) — чтобы к моменту,
+            # когда stop() перестанет ждать, PortAudio-стрим уже был закрыт.
             if mic_stream is not None:
                 try:
                     mic_stream.stop()
                     mic_stream.close()
                 except Exception:
-                    pass
+                    log.warning("не удалось закрыть mic stream", exc_info=True)
+                finally:
+                    with _live_mic_lock:
+                        _live_mic_streams -= 1
+            tap.stop()
 
     def _find_mac_mic(self, devices) -> tuple[Optional[int], int]:
         """Возвращает (index, channels) дефолтного микрофона на Mac.
