@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import time
 import tkinter as tk
 import tkinter.ttk as ttk
 from typing import Optional
@@ -19,7 +20,7 @@ SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
 _STAGE_LABELS: dict[str, str] = {
     "transcribing": "Транскрипция",
-    "diarizing":    "Диаризация спикеров...",
+    "diarizing":    "Диаризация",
     "aligning":     "Выравнивание...",
     "analysis":     "Смысловой анализ (LLM)...",
     "followup":     "Follow-up (LLM)...",
@@ -56,6 +57,11 @@ class ProcessingStatusWindow:
             self._schedule = _default_schedule
         self._control = control
         self._stage = ""
+        # Таймер этапа: время на паузе не считается.
+        self._stage_t0 = 0.0
+        self._paused_total = 0.0
+        self._pause_t0: Optional[float] = None
+        self._diar_step = ""
         self._pause_btn: Optional[tk.Button] = None
         self._stop_btn: Optional[tk.Button] = None
         self._win: Optional[tk.Toplevel] = None
@@ -212,6 +218,11 @@ class ProcessingStatusWindow:
         # не даём ему перетереть «Остановка...».
         if self._stage == "cancelling" and stage not in ("done", "error"):
             return
+        if stage != self._stage:
+            self._stage_t0 = time.monotonic()
+            self._paused_total = 0.0
+            if self._pause_t0 is not None:
+                self._pause_t0 = self._stage_t0
         self._stage = stage
         self._update_stage_label()
 
@@ -231,6 +242,11 @@ class ProcessingStatusWindow:
                     self._progressbar.configure(mode="determinate")
             except ValueError:
                 pass
+        elif stage == "diarizing":
+            # detail = текущий шаг pyannote («эмбеддинги 45%»), время тикает в _tick
+            if detail:
+                self._diar_step = detail
+            self._render_diarizing()
         elif stage in ("done", "error"):
             self._detail_var.set(detail if detail else "")
             if self._progressbar:
@@ -254,7 +270,22 @@ class ProcessingStatusWindow:
         if self._spinning and self._spinner_var:
             self._spinner_var.set(SPINNER[self._spinner_idx % len(SPINNER)])
             self._spinner_idx += 1
+        if self._stage == "diarizing":
+            self._render_diarizing()
         self._schedule(self._tick, 100)
+
+    def _stage_elapsed(self) -> float:
+        now = time.monotonic()
+        paused = self._paused_total
+        if self._pause_t0 is not None:
+            paused += now - self._pause_t0
+        return max(0.0, now - self._stage_t0 - paused)
+
+    def _render_diarizing(self) -> None:
+        if not self._detail_var:
+            return
+        elapsed = _fmt(self._stage_elapsed())
+        self._detail_var.set(f"{self._diar_step} · {elapsed}" if self._diar_step else elapsed)
 
     def _on_pause_toggle(self) -> None:
         if self._control is None or self._control.cancelled:
@@ -262,10 +293,14 @@ class ProcessingStatusWindow:
         if self._control.paused:
             log_action("status_window_resume", meeting_title=self._meeting_title, stage=self._stage)
             self._control.resume()
+            if self._pause_t0 is not None:
+                self._paused_total += time.monotonic() - self._pause_t0
+                self._pause_t0 = None
             self._pause_btn.configure(text="Пауза")
         else:
             log_action("status_window_pause", meeting_title=self._meeting_title, stage=self._stage)
             self._control.pause()
+            self._pause_t0 = time.monotonic()
             self._pause_btn.configure(text="Продолжить")
         self._update_stage_label()
         if self._progressbar and self._progressbar["mode"] == "indeterminate":

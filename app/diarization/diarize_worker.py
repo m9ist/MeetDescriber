@@ -12,8 +12,8 @@ cudnn64_9.dll; при совместной загрузке в одном про
 """
 import json
 import logging
-import struct
 import sys
+import time
 import warnings
 import wave
 from pathlib import Path
@@ -27,6 +27,7 @@ log = logging.getLogger(__name__)
 
 
 def _load_wav_as_tensor(path: Path):
+    import numpy as np
     import torch
 
     with wave.open(str(path), "rb") as wf:
@@ -36,19 +37,58 @@ def _load_wav_as_tensor(path: Path):
         n_frames    = wf.getnframes()
         raw         = wf.readframes(n_frames)
 
+    # numpy, а не struct.unpack: распаковка в tuple питоновских int на 2.4 ч
+    # стерео 16 кГц заняла 26 с CPU и гигабайты RAM (17.12).
     if sample_width == 2:
-        samples = struct.unpack(f"<{len(raw) // 2}h", raw)
-        tensor  = torch.tensor(samples, dtype=torch.float32) / 32768.0
+        samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
     elif sample_width == 4:
-        samples = struct.unpack(f"<{len(raw) // 4}i", raw)
-        tensor  = torch.tensor(samples, dtype=torch.float32) / 2147483648.0
+        samples = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
     else:
         raise ValueError(f"Unsupported sample_width={sample_width}")
 
     if n_channels > 1:
-        tensor = tensor.reshape(-1, n_channels).mean(dim=1)
+        samples = samples.reshape(-1, n_channels).mean(axis=1)
 
-    return tensor.unsqueeze(0), frame_rate   # (1, samples), rate
+    return torch.from_numpy(samples).unsqueeze(0), frame_rate   # (1, samples), rate
+
+
+# Что идёт ПОСЛЕ завершённого шага pyannote: hook зовётся по окончании шага,
+# а показывать в статус-окне нужно текущий.
+_NEXT_STEP = {
+    "segmentation":         "эмбеддинги",
+    "speaker_counting":     "эмбеддинги",
+    "embeddings":           "кластеризация",
+    "discrete_diarization": "сборка результата",
+}
+_STEP_LABELS = {"segmentation": "сегментация", "embeddings": "эмбеддинги"}
+
+
+def _emit_step(text: str) -> None:
+    """STEP:<текст> в stderr — родитель показывает его в статус-окне."""
+    print(f"STEP:{text}", file=sys.stderr, flush=True)
+
+
+class _StepHook:
+    """hook для pyannote: время каждого шага в лог, текущий шаг — родителю."""
+
+    def __init__(self) -> None:
+        self._mark = time.monotonic()
+        self._pct: dict[str, int] = {}
+
+    def __call__(self, step, artifact=None, file=None, total=None, completed=None) -> None:
+        if completed is not None:
+            if not total:
+                return
+            pct = min(100, completed * 100 // total)
+            if self._pct.get(step) != pct:
+                self._pct[step] = pct
+                _emit_step(f"{_STEP_LABELS.get(step, step)} {pct}%")
+            return
+        now = time.monotonic()
+        log.info("step %s done in %.1f s", step, now - self._mark)
+        self._mark = now
+        if step in _NEXT_STEP:
+            _emit_step(_NEXT_STEP[step])
 
 
 EMBEDDING_BATCH_SIZE = 4
@@ -65,6 +105,8 @@ def main() -> None:
         log.error("WAV not found: %s", wav_path)
         sys.exit(1)
 
+    # Импорт torch + pyannote сам по себе занимает ~30 с.
+    _emit_step("загрузка модели")
     import torch
 
     if torch.cuda.is_available():
@@ -93,12 +135,14 @@ def main() -> None:
         torch.cuda.set_per_process_memory_fraction(VRAM_FRACTION)
     log.info("pyannote loaded on %s", device)
 
+    _emit_step("чтение аудио")
     waveform, rate = _load_wav_as_tensor(wav_path)
     duration = waveform.shape[-1] / rate
     log.info("diarizing %.1f s ...", duration)
 
     audio  = {"waveform": waveform.cpu(), "sample_rate": rate}
-    result = pipeline(audio)
+    _emit_step("сегментация")
+    result = pipeline(audio, hook=_StepHook())
 
     annotation = getattr(result, "speaker_diarization", result)
     segments = [

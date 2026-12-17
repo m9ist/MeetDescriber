@@ -108,7 +108,7 @@ ctranslate2 (faster-whisper) и PyTorch (pyannote/gigaam) бандлят **ра�
 - `app/transcription/transcribe_worker.py` — ctranslate2 (faster-whisper), **`sys.modules["torch"] = None`** до `import ctranslate2` (иначе ctranslate2/converters/transformers.py делает `import torch` транзитивно)
 - `app/transcription/gigaam_worker.py` — gigaam + PyTorch на CUDA
 
-Все workers стартуются через `subprocess.Popen([sys.executable, "-u", worker.py, ...])` с `PYTHONUNBUFFERED=1`, `bufsize=1`. Stdout = JSON-результат, stderr = логи + `PROGRESS:cur/total`. Parent читает stderr в daemon-треде, stdout — `proc.stdout.read()` (НЕ `communicate()` — она запускает свой stderr-reader и гонится с нашим).
+Все workers стартуются через `subprocess.Popen([sys.executable, "-u", worker.py, ...])` с `PYTHONUNBUFFERED=1`, `bufsize=1`. Stdout = JSON-результат, stderr = логи + `PROGRESS:cur/total` (транскрипция) или `STEP:<шаг pyannote>` (диаризация: статус-окно показывает шаг и таймер этапа, время каждого шага — `step … done in N s` в логе). Parent читает stderr в daemon-треде, stdout — `proc.stdout.read()` (НЕ `communicate()` — она запускает свой stderr-reader и гонится с нашим).
 
 VRAM освобождается автоматически при exit worker'а — `unload_model()` теперь no-op.
 

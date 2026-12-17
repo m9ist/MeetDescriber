@@ -307,7 +307,10 @@ def _run_transcription(
             _prev_priority = _set_thread_priority_below_normal()
             try:
                 diarizer = PyannoteDiarizer()
-                diarization = diarizer.diarize(merged, control=control)
+                diarization = diarizer.diarize(
+                    merged, control=control,
+                    on_step=lambda step: _progress("diarizing", step),
+                )
             finally:
                 _restore_thread_priority(_prev_priority)
             _save_diarization_cache(diar_cache_path, diarization)

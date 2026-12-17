@@ -16,7 +16,7 @@ import sys
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from app.processing.worker_control import ProcessControl
 
@@ -41,6 +41,7 @@ class PyannoteDiarizer:
 
     def diarize(
         self, audio_path: Path, control: Optional[ProcessControl] = None,
+        on_step: Optional[Callable[[str], None]] = None,
     ) -> list[DiarizationSegment]:
         control = control or ProcessControl()
         # Пауза/стоп, нажатые до старта, — не поднимаем worker зря.
@@ -58,10 +59,16 @@ class PyannoteDiarizer:
             env={**os.environ, "PYTHONUNBUFFERED": "1", "PYANNOTE_METRICS_ENABLED": "false"},
         )
 
-        # Форвардим stderr worker'а в app.log в реальном времени
+        # Форвардим stderr worker'а в app.log в реальном времени,
+        # строки STEP:<текст> — текущий шаг для статус-окна.
         def _pipe_stderr() -> None:
             for line in proc.stderr:
-                log.debug("[diarize_worker] %s", line.rstrip())
+                line = line.rstrip()
+                if line.startswith("STEP:"):
+                    if on_step:
+                        on_step(line[5:])
+                else:
+                    log.debug("[diarize_worker] %s", line)
 
         t = threading.Thread(target=_pipe_stderr, daemon=True)
         t.start()
