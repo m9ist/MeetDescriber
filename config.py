@@ -66,9 +66,9 @@ WHISPER_MODEL = "large-v3"
 WHISPER_LANGUAGE = "ru"
 
 # Транскрипционный движок (Windows; на Mac всегда mlx-whisper):
-#   "whisper" — faster-whisper (default, чистая пунктуация, может терять
+#   "whisper" — faster-whisper (чистая пунктуация, может терять
 #               сегменты с длинными паузами, см. research/transcribe_compare)
-#   "gigaam"  — Sber GigaAM v4_rnnt (полнее по покрытию; ставит пунктуацию и пишет
+#   "gigaam"  — Sber GigaAM v4_rnnt (default; полнее по покрытию; ставит пунктуацию и пишет
 #               числа цифрами, лучше v3 на IT-терминах; v3_e2e_rnnt — для отката)
 TRANSCRIPTION_ENGINE = os.getenv("TRANSCRIPTION_ENGINE", "gigaam")
 GIGAAM_MODEL = os.getenv("GIGAAM_MODEL", "v4_rnnt")  # v4_rnnt | v4_ctc | v3_e2e_rnnt | v3_rnnt | v3_e2e_ctc | v3_ctc

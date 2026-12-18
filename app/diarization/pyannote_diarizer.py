@@ -53,10 +53,15 @@ class PyannoteDiarizer:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            # STEP:-строки на кириллице: без явного UTF-8 с обеих сторон worker
+            # кодирует stderr в ANSI-кодировку локали, и на cp1252 падает на первом шаге.
+            encoding="utf-8",
+            errors="replace",
             bufsize=1,
             cwd=str(_REPO_ROOT),
             # pyannote 4.x по умолчанию шлёт телеметрию (длительности файлов) на otel.pyannote.ai
-            env={**os.environ, "PYTHONUNBUFFERED": "1", "PYANNOTE_METRICS_ENABLED": "false"},
+            env={**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8",
+                 "PYANNOTE_METRICS_ENABLED": "false"},
         )
 
         # Форвардим stderr worker'а в app.log в реальном времени,
@@ -64,9 +69,13 @@ class PyannoteDiarizer:
         def _pipe_stderr() -> None:
             for line in proc.stderr:
                 line = line.rstrip()
-                if line.startswith("STEP:"):
-                    if on_step:
+                if line.startswith("STEP:") and on_step:
+                    # Исключение из UI-колбэка убило бы reader: pipe переполнится,
+                    # worker встанет на записи в stderr, а stdout.read() — навсегда.
+                    try:
                         on_step(line[5:])
+                    except Exception:
+                        log.exception("on_step failed")
                 else:
                     log.debug("[diarize_worker] %s", line)
 

@@ -38,16 +38,21 @@ def _load_wav_as_tensor(path: Path):
         raw         = wf.readframes(n_frames)
 
     # numpy, а не struct.unpack: распаковка в tuple питоновских int на 2.4 ч
-    # стерео 16 кГц заняла 26 с CPU и гигабайты RAM (17.12).
+    # стерео 16 кГц заняла 26 с CPU и гигабайты RAM (17.12). Каналы сводим
+    # прямо из int, а масштабируем на месте: astype + деление давали две
+    # полноразмерные float32-копии стерео, пик ~4x размера файла вместо ~1x.
     if sample_width == 2:
-        samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+        ints, scale = np.frombuffer(raw, dtype="<i2"), 1.0 / 32768.0
     elif sample_width == 4:
-        samples = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
+        ints, scale = np.frombuffer(raw, dtype="<i4"), 1.0 / 2147483648.0
     else:
         raise ValueError(f"Unsupported sample_width={sample_width}")
 
     if n_channels > 1:
-        samples = samples.reshape(-1, n_channels).mean(axis=1)
+        samples = ints.reshape(-1, n_channels).mean(axis=1, dtype=np.float32)
+    else:
+        samples = ints.astype(np.float32)
+    samples *= scale
 
     return torch.from_numpy(samples).unsqueeze(0), frame_rate   # (1, samples), rate
 
@@ -61,6 +66,7 @@ _NEXT_STEP = {
     "discrete_diarization": "сборка результата",
 }
 _STEP_LABELS = {"segmentation": "сегментация", "embeddings": "эмбеддинги"}
+_LOG_NAMES = {"discrete_diarization": "clustering+reconstruct"}
 
 
 def _emit_step(text: str) -> None:
@@ -76,6 +82,13 @@ class _StepHook:
         self._pct: dict[str, int] = {}
 
     def __call__(self, step, artifact=None, file=None, total=None, completed=None) -> None:
+        # Отображение прогресса не должно валить диаризацию на полчаса.
+        try:
+            self._report(step, total, completed)
+        except Exception:
+            log.exception("step hook failed (step=%s)", step)
+
+    def _report(self, step, total, completed) -> None:
         if completed is not None:
             if not total:
                 return
@@ -84,8 +97,10 @@ class _StepHook:
                 self._pct[step] = pct
                 _emit_step(f"{_STEP_LABELS.get(step, step)} {pct}%")
             return
+        # Время шага включает паузу (NtSuspendProcess / SIGSTOP часы не останавливает).
+        # Интервал до discrete_diarization — это кластеризация + сборка разметки.
         now = time.monotonic()
-        log.info("step %s done in %.1f s", step, now - self._mark)
+        log.info("step %s done in %.1f s", _LOG_NAMES.get(step, step), now - self._mark)
         self._mark = now
         if step in _NEXT_STEP:
             _emit_step(_NEXT_STEP[step])
