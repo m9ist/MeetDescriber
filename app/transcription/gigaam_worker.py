@@ -5,7 +5,7 @@ Worker-процесс транскрипции через GigaAM (Sber, native R
 что torch/cuDNN из gigaam не конфликтуют с ctranslate2 в parent.
 
 Вход:  argv[1] = путь к аудиофайлу
-       argv[2] = (опц.) модель: v3_e2e_rnnt | v3_rnnt | v3_ctc | v3_e2e_ctc | v2_*
+       argv[2] = (опц.) модель: v4_rnnt | v4_ctc | v3_e2e_rnnt | v3_rnnt | v3_ctc | v3_e2e_ctc
 Выход: JSON {segments, language, duration} в stdout
        PROGRESS:cur/total + логи — в stderr
 
@@ -15,7 +15,7 @@ Worker-процесс транскрипции через GigaAM (Sber, native R
   3. GigaAM транскрибирует каждый чанк
   4. Сегменты возвращаются с реальными таймстампами из VAD
 
-Пунктуацию дают только e2e-модели (v3_e2e_*); диаризация — не задача движка.
+Пунктуацию дают v4 (голова e2e) и v3_e2e_*; диаризация — не задача движка.
 """
 import sys
 
@@ -84,6 +84,17 @@ def _load_audio_pyav_int16(path: Path):
         chunks.append(r.to_ndarray().reshape(-1).astype(np.int16))
     container.close()
     return np.concatenate(chunks), 16000
+
+
+def _result_text(result) -> str:
+    """Текст из результата model.transcribe().
+
+    v4 — двухголовая модель: отдаёт {"e2e": ..., "raw": ...}, берём e2e
+    (пунктуация, заглавные, числа цифрами). v3 отдаёт один TranscriptionResult.
+    """
+    if isinstance(result, dict):
+        result = result.get("e2e") or next(iter(result.values()))
+    return result.text.strip()
 
 
 def main() -> None:
@@ -163,7 +174,7 @@ def main() -> None:
             wf.setframerate(sample_rate)
             wf.writeframes(chunk_i16.tobytes())
         try:
-            text = model.transcribe(str(tmp_wav)).text.strip()
+            text = _result_text(model.transcribe(str(tmp_wav)))
         finally:
             try: tmp_wav.unlink()
             except OSError: pass

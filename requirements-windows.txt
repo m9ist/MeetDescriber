@@ -9,8 +9,8 @@ PyAudioWPatch>=0.2.12
 
 # Транскрипция (GPU через CUDA)
 faster-whisper>=1.0.0
-# GigaAM v3 есть только в git (на PyPI лежит 0.1.0 без v3)
-gigaam @ git+https://github.com/salute-developers/GigaAM.git@7447938d791c4f3e643386ee22c33777004293a5
+# GigaAM v4 есть только в git (на PyPI лежит 0.1.0 без v3/v4); 1.0.0 держит и v3 — для отката
+gigaam @ git+https://github.com/salute-developers/GigaAM.git@323ca6982c2238f9a7dd728e769dce09e1bcb908
 
 # PyTorch с CUDA — устанавливать отдельно по инструкции:
 # https://pytorch.org/get-started/locally/
