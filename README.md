@@ -20,7 +20,7 @@
   - Windows: **GigaAM v4_rnnt** (Sber, default, с пунктуацией) или faster-whisper (large-v3) — переключатель `TRANSCRIPTION_ENGINE`
   - macOS: mlx-whisper / Apple Silicon
 - ✅ Диаризация спикеров (pyannote.audio 4.x, CUDA на Win)
-- ✅ LLM-анализ и follow-up через `claude -p` (подписка Claude.ai)
+- ✅ LLM-анализ и follow-up через `claude -p` (подписка Claude.ai) или [pi](https://pi.dev). Агент и модель выбираются в окне этапа, выбор запоминается отдельно для анализа и follow-up
 - ✅ Tray-приложение с меню заданий, окно «Все совещания»
 - ✅ Спектр-визуализатор АЧХ при записи
 - ✅ Alert «⚠ Микрофон лагает» при drift >5s между mic и loopback
@@ -139,6 +139,7 @@ YYYY-MM-DD_<title>_followup_prompt.md   ← промпт для ручного �
 |------------|----------|
 | `HUGGINGFACE_TOKEN` | Токен HuggingFace (gated repo: pyannote/speaker-diarization-community-1) |
 | `CLAUDE_CLI` | Путь к `claude.exe` (опционально — обнаруживается автоматически) |
+| `PI_CLI` | Путь к pi (опционально — обнаруживается автоматически). Список моделей берётся из `enabledModels` в настройках pi |
 | `TRANSCRIPTION_ENGINE` | `gigaam` (default на Win) или `whisper` — выбор движка транскрипции |
 | `GIGAAM_MODEL` | `v4_rnnt` (default), `v4_ctc`, `v3_e2e_rnnt`, `v3_rnnt`, `v3_e2e_ctc`, `v3_ctc` — модель GigaAM |
 | `HF_HUB_DISABLE_SYMLINKS_WARNING` | Установить `1` на Windows без Developer Mode |

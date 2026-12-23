@@ -1,5 +1,5 @@
 """
-Смысловой анализ расшифровки через claude CLI.
+Смысловой анализ расшифровки через агента (Claude или pi).
 
 Промпт сохраняется в *_analysis_prompt.md — можно запустить вручную.
 Результат: _analysis.md
@@ -10,7 +10,6 @@ import logging
 from pathlib import Path
 from typing import Callable, Optional
 
-import config
 from prompts import ANALYSIS_SYSTEM_PROMPT as SYSTEM_PROMPT
 from prompts import ANALYSIS_USER_TEMPLATE as USER_PROMPT_TEMPLATE
 
@@ -94,8 +93,7 @@ def write_analysis_md(
 
     if ask_claude is None:
         raise RuntimeError("ask_claude не передан — ручной запуск невозможен")
-    cli = config._find_claude_cli()
-    result = ask_claude("анализ", prompt_path, cli,
+    result = ask_claude("анализ", prompt_path,
                         chat_prompt=chat_prompt, output_path=path)
     if result is None:
         raise RuntimeError("Пользователь отменил генерацию анализа")

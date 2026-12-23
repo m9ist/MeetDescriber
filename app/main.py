@@ -162,6 +162,7 @@ from app.storage.db import init_db, get_conn, update_session, update_job_paths
 from app.storage.file_manager import rename_session_docs
 from app.capture.audio_capture import AudioCapture
 from app.extension.native_host import BRIDGE_HOST, BRIDGE_PORT
+from app.processing.agents import AgentRunner
 from app.ui import notifications, tray as tray_module, dialogs
 from app.ui.spectrum import SpectrumWidget
 from app.ui.status_window import ProcessingStatusWindow
@@ -194,6 +195,8 @@ class App:
         # замороженный паузой worker иначе переживёт приложение и будет держать VRAM.
         # Значение — job_id: удаление из трея пропускает задания с живым пайплайном.
         self._pipeline_controls: dict = {}
+        self._pipeline_lock = threading.Lock()  # запуск приходит и из трея, и из окон
+        self._agents = AgentRunner()
         # На Mac: PyObjC callbacks не могут безопасно вызывать tkinter напрямую.
         # Все tkinter-операции передаём через эту очередь и выполняем в main loop.
         self._mac_queue: queue.SimpleQueue = queue.SimpleQueue()
@@ -693,20 +696,30 @@ class App:
     # ── Задания ───────────────────────────────────────────────────────────────
 
     def _make_ask_claude(self) -> "Callable":
-        """Возвращает callback для диалога ручного запуска Claude."""
+        """Возвращает callback, который открывает окно этапа и ждёт его закрытия."""
         import queue as _queue
         from app.ui.dialogs import ClaudeManualDialog
 
-        def ask_claude(stage: str, prompt_path, cli: str,
-                       chat_prompt: str = "", output_path=None):
+        def ask_claude(stage: str, prompt_path, chat_prompt: str = "", output_path=None):
             result_q = _queue.Queue()
-            self._schedule(
-                lambda: ClaudeManualDialog(
-                    self._root, stage, prompt_path, cli, result_q,
-                    chat_prompt=chat_prompt, output_path=output_path,
-                )
-            )
-            return result_q.get(timeout=config.CLAUDE_DIALOG_TIMEOUT_SEC)
+
+            def show():
+                try:
+                    ClaudeManualDialog(
+                        self._root, stage, prompt_path, self._agents, result_q,
+                        chat_prompt=chat_prompt, output_path=output_path,
+                    )
+                except Exception as e:
+                    log.error("окно этапа «%s» не открылось", stage, exc_info=True)
+                    result_q.put(e)
+
+            self._schedule(show)
+            # Без предела: пока окно открыто, его ответ нужен. С пределом обработка
+            # падала, а окно оставалось, и нажатия в нём уже ни на что не влияли.
+            result = result_q.get()
+            if isinstance(result, Exception):
+                raise RuntimeError(f"Окно этапа не открылось: {result}") from result
+            return result
 
         return ask_claude
 
@@ -724,7 +737,16 @@ class App:
         title = row["title"] if row else "Встреча"
 
         control = ProcessControl()
-        self._pipeline_controls[control] = job_id
+        # Статус в БД не годится: на анализе и follow-up он остаётся transcribed/analyzed.
+        with self._pipeline_lock:
+            busy = job_id in self._pipeline_controls.values()
+            if not busy:
+                self._pipeline_controls[control] = job_id
+        if busy:
+            log.warning("job %d уже обрабатывается, второй запуск отклонён", job_id)
+            self._schedule(lambda: dialogs.show_info(
+                self._root, "for_meets", f"«{title}» уже обрабатывается."))
+            return
         modal = ProcessingStatusWindow(self._root, title, schedule_fn=self._schedule,
                                        control=control)
         modal.show()
@@ -979,6 +1001,7 @@ class App:
         for control in list(self._pipeline_controls):
             log.info("quit: stopping pipeline worker")
             control.stop()
+        self._agents.stop_all()
         stop_thread = self._stop_thread
         if stop_thread is not None:
             # Фоновая остановка ещё разрушает стримы: daemon-поток, убитый на выходе

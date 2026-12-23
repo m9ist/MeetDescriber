@@ -6,7 +6,7 @@
 - автоматически стартует/останавливает запись через Chrome Extension (Native Messaging)
 - транскрибирует через GigaAM (Sber, native RU, default на Windows) либо faster-whisper, mlx-whisper на Mac — выбор через `TRANSCRIPTION_ENGINE`
 - диаризует через pyannote.audio 4.x (CUDA на Windows, CPU на Mac)
-- генерирует три документа: транскрипцию, смысловой анализ, follow-up через Claude Code CLI
+- генерирует три документа: транскрипцию, смысловой анализ, follow-up через Claude Code CLI или pi (выбор в окне этапа)
 - показывает всё через tray/menubar иконку + tkinter диалоги
 
 ## Agent skills
@@ -27,15 +27,16 @@ Single-context: один `GLOSSARY.md` в корне, решения в `docs/ad
 
 | Что | Команда |
 |---|---|
-| Сборка | `python -m compileall -q app tools config.py prompts.py setup.py` |
+| Сборка | `python -m compileall -q app tools tests config.py prompts.py setup.py` |
 | Импорт | `python -c "import app.main, app.processing.pipeline, app.ui.dialogs"` |
-| Линт | `python -m pyflakes app tools config.py prompts.py setup.py` |
-| Тесты | Пока нет. Появятся с задачей #24: `python -m pytest` |
+| Линт | `python -m pyflakes app tools tests config.py prompts.py setup.py` |
+| Тесты | `python -m pytest tests` |
 
 Особенности:
 
-- На 2026-12-23 pyflakes выдаёт 16 замечаний и код 1 на чистом дереве. Требование к Таске: новых не добавлять.
-- pyflakes не входит в `requirements-*.txt`, ставится отдельно: `pip install pyflakes`.
+- На 2026-12-23 pyflakes выдаёт 15 замечаний и код 1 на чистом дереве. Требование к Таске: новых не добавлять.
+- pytest и pyflakes ставятся отдельно: `pip install -r requirements-dev.txt`.
+- Тесты идут около 15 секунд, сеть и настоящие модели не нужны: вместо агентов работает `tests/fake_agent.py`.
 - Проверка импорта создаёт `app.log` в корне, git его игнорирует.
 - `python setup.py` сюда не входит: это ручная диагностика звука, моделей и Chrome на живой машине.
 
@@ -54,7 +55,7 @@ Single-context: один `GLOSSARY.md` в корне, решения в `docs/ad
 - `app/processing/pipeline.py` — порядок этапов и статусы
 - `app/storage/db.py` — схема БД и миграции
 - `config.py`, `prompts.py`
-- `requirements-windows.txt`, `requirements-mac.txt`
+- `requirements-*.txt`
 
 ### Карта модулей
 
@@ -64,17 +65,18 @@ Single-context: один `GLOSSARY.md` в корне, решения в `docs/ad
 | `app/capture/` | `AudioCapture`: WASAPI loopback (Win), Core Audio Tap (Mac, `mac_tap.py`), фильтр тишины, drift warning | Всё про захват звука |
 | `app/diarization/` | `pyannote_diarizer.py` (тонкий фасад), `diarize_worker.py` (отдельный процесс, CUDA) | Код с PyTorch — только в worker |
 | `app/transcription/` | `backend.py` (factory), GigaAM, faster-whisper, mlx-whisper и их worker'ы | Новый движок — свой backend плюс свой worker, выбор в `backend.py` |
-| `app/processing/` | `pipeline.py` (порядок этапов), `analysis.py`, `followup.py`, `worker_control.py` (пауза и остановка) | Этапы обработки. Без tkinter |
+| `app/processing/` | `pipeline.py` (порядок этапов), `analysis.py`, `followup.py`, `agents.py` (запуск Claude и pi), `worker_control.py` (пауза и остановка ML-процессов) | Этапы обработки. Без tkinter |
 | `app/storage/` | `db.py` (SQLite и миграции), `file_manager.py` (чанки, пути документов), `meetings_repo.py` (запросы для окна совещаний) | Новая колонка — `ALTER TABLE` в `init_db()`, старые миграции не править |
 | `app/ui/` | Трей, диалоги, спектр, статус-окно, уведомления, окно совещаний, `mac_window.py` (`harden_for_mac`), `user_actions.py` (`log_action`) | Новое окно — отдельный файл |
 | `app/extension/` | Расширение Chrome, Native Messaging host, `install_host.py` | Всё про связь с Chrome |
-| `config.py` | Пути, константы, выбор движка, поиск Claude CLI, `IS_MAC` / `IS_WINDOWS` | Любая настройка и лимит |
+| `config.py` | Пути, константы, выбор движка, модели Claude, поиск Claude и pi, `IS_MAC` / `IS_WINDOWS` | Любая настройка и лимит |
 | `prompts.py` | Шаблоны промптов анализа и follow-up | Тексты промптов |
+| `tests/` | pytest: `agents.py` с подставным агентом | `test_<модуль>.py` |
 | `tools/` | `transcribe_file.py` — разовая транскрипция файла без БД (`docs/TRANSCRIBE_FILE.md`); `legacy/` | Разовые утилиты |
 | `research/` | Сравнение движков транскрипции (`research/transcribe_compare/README.md`) | Эксперименты, приложение отсюда ничего не импортирует |
 | `vendor/audiotee/` | Swift-CLI для захвата звука на Mac | Чужой код, без нужды не править |
 
-Данные лежат в `data/`, в git не попадают: `documents/` (готовые MD-файлы), `recordings/` (WAV-чанки по сессиям), `meets.db`.
+Данные лежат в `data/`, в git не попадают: `documents/` (готовые MD-файлы), `recordings/` (WAV-чанки по сессиям), `meets.db`, `agent_choice.json` (агент и модель последнего запуска).
 
 ### Конвенции кода
 
@@ -88,7 +90,7 @@ Single-context: один `GLOSSARY.md` в корне, решения в `docs/ad
 - **Ошибки:** пойманное исключение логируется со стектрейсом (`exc_info=True`) или пробрасывается. В старом коде есть `except: pass`, новых не добавлять; намеренный пропуск объяснять комментарием.
 - **UI:** каждое действие пользователя — через `log_action`. Отложенные вызовы — через `App._schedule`, не через `after()`.
 - **Коммиты:** `feat|fix|docs|refactor|chore(область): …` на русском, в теле причина изменения.
-- **Тесты:** пока нет. Задача #24 заводит `tests/` на pytest.
+- **Тесты:** pytest в `tests/`. Проверяют то, что видно снаружи модуля, а не порядок внутренних вызовов.
 
 ### Словарь стадий
 
@@ -102,7 +104,7 @@ Single-context: один `GLOSSARY.md` в корне, решения в `docs/ad
 - pyannote.audio 4.0.4 (CUDA на Win, CPU на Mac), SQLite (app/storage/db.py)
 - PyTorch (Win): **2.8.0+cu128** — ставится отдельно с индекса `cu128` до `requirements-windows.txt`. Ниже 2.8 нельзя (требование pyannote 4.x), выше без нужды не поднимать — torchcodec 0.7 совместим только с 2.8; с PyPI на Windows приезжает сборка без CUDA
 - ffmpeg: через `static-ffmpeg` pip-пакет (бандлит бинарь, без admin)
-- LLM: Claude Code CLI subprocess с флагами `-p - --allowedTools Write Edit`, `cwd` = корень проекта
+- LLM: Claude Code CLI или pi отдельным процессом, `cwd` = корень проекта. Флаги — в `AgentRunner.command()`
 - **Anthropic API намеренно не используется**: корпоративные Google Workspace аккаунты не разрешают подключать сторонние OAuth/API приложения. Используем только CLI.
 
 ## Запуск
@@ -136,10 +138,11 @@ python tools/legacy/test_blackhole.py
 ```
 HUGGINGFACE_TOKEN=...        # обязательно — gated pyannote (speaker-diarization-community-1) + GigaAM longform VAD
 CLAUDE_CLI=...               # опционально — путь к claude CLI (иначе автодетект)
+PI_CLI=...                   # опционально — путь к pi (иначе ~/.pi/agent/bin, затем PATH)
 TRANSCRIPTION_ENGINE=gigaam  # опционально: gigaam (default Win) | whisper
 GIGAAM_MODEL=v4_rnnt         # опционально: v4_rnnt (default) | v4_ctc | v3_e2e_rnnt | v3_rnnt | v3_e2e_ctc | v3_ctc
 ```
-Автодетект claude CLI: `%APPDATA%\Claude\claude-code\*\claude.exe` (Win) → `~/Library/Application Support/Claude/claude-code-vm/*/claude` (Mac) → fallback: `shutil.which("claude")`.
+Автодетект claude CLI: `%APPDATA%\Claude\claude-code\*\claude.exe` (Win), `~/.local/bin/claude` и другие типичные места (Mac), затем `PATH`. Не найден — в окне этапа «Claude не найден».
 
 `HUGGINGFACE_TOKEN` копируется в `HF_TOKEN` (faster-whisper и gigaam читают разные имена).
 
@@ -172,6 +175,18 @@ VRAM освобождается автоматически при exit worker'а
 - На выходе из приложения `_on_quit` останавливает worker'ы всех идущих пайплайнов: замороженный иначе пережил бы приложение
 - «Остановить» — terminate → kill через 5 с, `PipelineCancelledError`; job откатывается в `pending`/`transcribed`/`analyzed` по готовым документам. Продолжение — обычное «Обработать»: кэш `diarization.json` подхватится, прерванная транскрипция пойдёт с начала
 - mlx-whisper (Mac) работает in-process — пауза и остановка срабатывают только на границе этапа, до неё транскрипция продолжает идти
+
+### Агенты анализа и follow-up
+`app/processing/agents.py`: `AgentRunner` один на приложение, `Run` — один запуск. Окно (`ClaudeManualDialog`) только показывает состояние.
+
+- **Модели:** у Claude короткие имена из `config.CLAUDE_MODELS`, у pi — точные записи `enabledModels` из его настроек. Уровень рассуждений всегда `high`
+- **pi подменяет незнакомую модель похожей** (на `zai/glm-5` ответила `glm-5.4`), поэтому перед запуском имя сверяется с `pi --list-models`
+- **У pi нет терминала**, только чтение и запись файлов: сказанное на встрече не должно запускать команды. `--no-extensions` нужен отдельно от `--no-mcp`: MCP может прийти из расширения
+- **Остановка убивает всё дерево** (`taskkill /T`, на Mac группа процессов): pi на Windows — это `cmd → node → node`, после `terminate()` оба node живут дальше
+- **`Run.stop()` только поднимает флаг.** Убивает процессы и удаляет недописанный документ поток `execute()`, в этом порядке. Документ, который был до запуска, не трогается
+- **Вывод агента идёт в файлы, не в pipe:** переживший агента потомок держал бы pipe, и чтение не кончилось бы
+- **Окно ждут без предела времени.** Раньше после предела обработка падала, а окно оставалось и ни на что не влияло. Один запуск ограничен `AGENT_RUN_TIMEOUT_SEC`
+- **Повторный запуск идущей обработки отклоняется** в `App._on_process_job`: статус в БД на этих этапах остаётся `transcribed`/`analyzed` и о работе не говорит
 
 ### Транскрипция: переключатель движка
 - `config.TRANSCRIPTION_ENGINE = "gigaam"` (default) | `"whisper"`
@@ -227,7 +242,7 @@ Loopback читает отдельный поток `lb-reader`, микрофо�
 - статусы job: `pending` → `processing` → `transcribed` → `analyzed` → `done` (+ `error`)
 - `init_db()` сбрасывает зависшие `processing` → `pending` при старте
 - LLM-промпты сохраняются в `*_analysis_prompt.md` / `*_followup_prompt.md` для ручного перезапуска
-- `ClaudeManualDialog` показывается **всегда** на этапах анализа и follow-up (не как fallback, а основной путь). Кнопки: «Запустить» (subprocess с `--allowedTools Write Edit`), «Скопировать команду», «Скопировать промпт», «Этап выполнен», «Пропустить»
+- `ClaudeManualDialog` показывается **всегда** на этапах анализа и follow-up (не как fallback, а основной путь). Агент и модель — на кнопке «Запустить», во время работы она становится «Остановить». Остальное под «Ещё»: «Скопировать промпт», «Скопировать команду», «Открыть CMD», «Этап выполнен»
 - `sqlite3.Row` → всегда конвертировать в `dict()` перед `.get()`
 - Шаблоны промптов — в `prompts.py` (функции `build_analysis_prompt()` / `build_followup_prompt()`)
 - quality-модель (whisper-tiny) на CPU — CUDA context crash из ThreadPoolExecutor

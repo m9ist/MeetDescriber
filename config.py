@@ -5,6 +5,7 @@ import os
 import sys
 import site
 from pathlib import Path
+from typing import Optional
 
 from dotenv import load_dotenv
 
@@ -29,6 +30,7 @@ DATA_DIR = ROOT_DIR / "data"
 RECORDINGS_DIR = DATA_DIR / "recordings"
 DOCUMENTS_DIR = DATA_DIR / "documents"
 DB_PATH = DATA_DIR / "meets.db"
+AGENT_CHOICE_PATH = DATA_DIR / "agent_choice.json"  # агент и модель последнего запуска
 
 load_dotenv(ROOT_DIR / ".env", override=True)
 
@@ -73,27 +75,27 @@ WHISPER_LANGUAGE = "ru"
 TRANSCRIPTION_ENGINE = os.getenv("TRANSCRIPTION_ENGINE", "gigaam")
 GIGAAM_MODEL = os.getenv("GIGAAM_MODEL", "v4_rnnt")  # v4_rnnt | v4_ctc | v3_e2e_rnnt | v3_rnnt | v3_e2e_ctc | v3_ctc
 
-# Claude CLI — таймауты
+# Агенты анализа и follow-up (app/processing/agents.py)
 # Длинные встречи анализируются десятки минут: 5 мин (прежнее значение)
 # убивало claude на середине.
-CLAUDE_RUN_TIMEOUT_SEC = 3600      # сколько ждём сам claude -p
-CLAUDE_DIALOG_TIMEOUT_SEC = 7200   # сколько pipeline ждёт результат из диалога
+AGENT_RUN_TIMEOUT_SEC = 3600       # предел одного запуска, одинаковый для Claude и pi
+# Короткие имена Claude Code сам разворачивает в свежие версии. Первая — по умолчанию.
+CLAUDE_MODELS = ["opus", "sonnet", "fable", "haiku"]
 
 # Claude CLI — путь к исполняемому файлу
 # Задаётся через CLAUDE_CLI в .env (например C:/Users/Oleg/.local/bin/claude.exe).
-# Фолбек: платформо-зависимые типичные пути, затем PATH, затем "claude".
+# Фолбек: платформо-зависимые типичные пути, затем PATH.
 import glob as _glob
 import shutil as _shutil
 
 
-def _find_claude_cli() -> str:
-    """Возвращает путь к claude CLI.
+def _find_claude_cli() -> Optional[str]:
+    """Возвращает путь к claude CLI или None, если он не найден.
 
     Приоритет:
     1. CLAUDE_CLI в .env — явный путь
     2. Типичные пути установки для текущей платформы
     3. PATH (shutil.which)
-    4. Фолбек: "claude"
     """
     if _env := os.getenv("CLAUDE_CLI"):
         if os.path.isfile(_env):
@@ -120,9 +122,24 @@ def _find_claude_cli() -> str:
             if os.path.isfile(_p):
                 return _p
 
-    if _which := _shutil.which("claude"):
-        return _which
-    return "claude"
+    return _shutil.which("claude")
+
+
+def _find_pi_cli() -> Optional[str]:
+    """Путь к pi или None: PI_CLI в .env → стандартное место установки → PATH."""
+    if _env := os.getenv("PI_CLI"):
+        if os.path.isfile(_env):
+            return _env
+    _p = os.path.expanduser(os.path.join("~", ".pi", "agent", "bin", "pi.cmd" if IS_WINDOWS else "pi"))
+    if os.path.isfile(_p):
+        return _p
+    return _shutil.which("pi")
+
+
+def _pi_settings_path() -> Path:
+    """Настройки pi: оттуда берётся короткий список моделей (enabledModels)."""
+    _dir = os.getenv("PI_CODING_AGENT_DIR") or os.path.join("~", ".pi", "agent")
+    return Path(_dir).expanduser() / "settings.json"
 
 
 def ensure_dirs() -> None:
