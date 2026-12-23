@@ -330,6 +330,7 @@ class ClaudeManualDialog:
                     command=lambda c=choice: _safe_after(self._win, 0, lambda: self._on_pick(c)))
 
     def _toggle_more(self) -> None:
+        self._log("dialog_claude_toggle_more")
         self._more_open = not self._more_open
         if self._more_open:
             self._more_box.pack(fill="x", pady=(4, 0))

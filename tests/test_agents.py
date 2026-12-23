@@ -2,6 +2,7 @@
 import ctypes
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -192,6 +193,26 @@ def test_agent_gets_prompt_model_and_rights(env, choice, expected):
         assert part in args
 
 
+@pytest.mark.parametrize("shell", ["cmd", "bash"])
+def test_copied_command_works_in_terminal(env, shell):
+    """Команду вставляют и в cmd («Открыть CMD»), и в Git Bash; в путях кириллица и пробелы."""
+    if shell == "cmd" and sys.platform != "win32":
+        pytest.skip("cmd есть только на Windows")
+    env.monkeypatch.setenv("FAKE_AGENT", "write")
+    prompt = env.prompt.rename(env.tmp / "2026-12-23_Моя встреча_prompt.md")
+    command = env.runner.shell_command(CLAUDE, prompt)
+    if shell == "cmd":
+        script = env.tmp / "run.cmd"
+        script.write_bytes(f"@chcp 65001 >nul\r\n{command}\r\n".encode("utf-8"))
+        subprocess.run(["cmd", "/c", str(script)], check=True, timeout=20)
+    else:
+        bash = r"C:\Program Files\Git\bin\bash.exe" if sys.platform == "win32" else "bash"
+        if sys.platform == "win32" and not Path(bash).exists():
+            pytest.skip("нет Git Bash")
+        subprocess.run([bash, "-c", command], check=True, timeout=20)
+    assert env.document.exists()
+
+
 def test_no_document_is_error_with_agent_answer(env):
     result = env.start("silent").execute()
     assert result.status == agents.NO_DOCUMENT
@@ -256,6 +277,14 @@ def test_stop_keeps_ready_document(env):
     run.stop(keep_document=True)
     assert finish().status == agents.STOPPED
     env.assert_no_processes()
+    assert env.document.exists()
+
+
+def test_exit_does_not_drop_accepted_document(env):
+    run, finish = env.start_hanging()
+    run.stop(keep_document=True)  # «Этап выполнен»
+    env.runner.stop_all()         # и сразу выход из приложения
+    finish()
     assert env.document.exists()
 
 

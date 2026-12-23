@@ -14,7 +14,6 @@ import json
 import logging
 import os
 import re
-import shlex
 import signal
 import subprocess
 import tempfile
@@ -196,11 +195,14 @@ class AgentRunner:
                 "--no-skills", "--no-context-files"]
 
     def shell_command(self, choice: Choice, prompt_path: Path) -> str:
-        """Та же команда строкой для bash / Git Bash."""
-        def unix(value) -> str:
-            return shlex.quote(str(value).replace("\\", "/"))
-        args = " ".join(unix(a) for a in self.command(choice))
-        return f"cd {unix(config.ROOT_DIR)} && {args} < {unix(prompt_path)}"
+        """Та же команда строкой: работает и в cmd («Открыть CMD»), и в bash.
+
+        Поэтому пути в двойных кавычках: одинарные из shlex.quote cmd не понимает.
+        """
+        def quoted(path) -> str:
+            return '"{}"'.format(str(path).replace("\\", "/"))
+        cli, *args = self.command(choice)
+        return f"cd {quoted(config.ROOT_DIR)} && {quoted(cli)} {' '.join(args)} < {quoted(prompt_path)}"
 
     def start(self, stage: str, choice: Choice, prompt_path: Path, output_path: Path,
               timeout: float = config.AGENT_RUN_TIMEOUT_SEC) -> Run:
@@ -247,7 +249,8 @@ class Run:
 
     def stop(self, keep_document: bool = False) -> None:
         """Не блокирует. keep_document — документ готов, хотя агент ещё работает."""
-        self._keep_document = keep_document
+        # Не сбрасывать: после «Этап выполнен» остановить может ещё и выход из приложения.
+        self._keep_document = self._keep_document or keep_document
         self._stop.set()
 
     def wait_done(self, timeout: float) -> bool:
@@ -368,17 +371,22 @@ class Run:
 def _kill_tree(proc: subprocess.Popen) -> None:
     """Убивает процесс со всеми потомками: pi на Windows — это cmd → node → node."""
     if config.IS_WINDOWS:
-        r = subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True,
-                           timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
-        if r.returncode != 0:
-            log.warning("taskkill pid=%d rc=%d: %s", proc.pid, r.returncode,
-                        r.stderr.decode("cp866", errors="replace").strip())
+        try:
+            r = subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True,
+                               timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
+            if r.returncode != 0:
+                log.warning("taskkill pid=%d rc=%d: %s", proc.pid, r.returncode,
+                            r.stderr.decode("cp866", errors="replace").strip())
+        except (OSError, subprocess.TimeoutExpired):
+            log.error("taskkill pid=%d не сработал, потомки агента могли остаться", proc.pid,
+                      exc_info=True)
+            proc.kill()
     else:
         for sig in (signal.SIGTERM, signal.SIGKILL):
             try:
                 os.killpg(proc.pid, sig)  # start_new_session: pid агента = id группы
-            except ProcessLookupError:
-                break  # группа уже пуста
+            except (ProcessLookupError, PermissionError):
+                break  # группа пуста; macOS отвечает EPERM, если в ней остались одни зомби
             try:
                 proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
