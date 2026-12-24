@@ -588,17 +588,16 @@ class App:
         self._capture = AudioCapture(session_dir=session_dir)
         self._capture.on_error = lambda e: log.error("capture error: %s", e, exc_info=e)
         self._capture.on_audio_frame = self._spectrum.push_frame
+        # Формат спектру сообщает сам поток захвата. Раньше его читали отсюда через
+        # 300 мс после старта: не успел захват открыть PortAudio — спектр получал
+        # 0 каналов, молчал всю запись, а его буфер рос без предела и копировался
+        # в потоке захвата на каждом кадре.
+        self._capture.on_format = self._spectrum.set_format
         self._capture.on_drift_warning = lambda d: notifications.mic_drift_warning(d)
         self._capture.on_mic_problem = notifications.mic_problem
         self._capture.on_loopback_problem = notifications.loopback_problem
         self._capture.on_quality_low = lambda idx, score: notifications.quality_low()
         self._capture.start(device_index=device_index)
-
-        # Обновляем формат в спектре после старта (rate/channels известны из потока)
-        def _update_spectrum_fmt():
-            if self._capture:
-                self._spectrum.set_format(self._capture._rate, self._capture._channels)
-        self._schedule(_update_spectrum_fmt, 300)
 
         self._spectrum.show()
         self._tray.set_recording(True, self._current_title)

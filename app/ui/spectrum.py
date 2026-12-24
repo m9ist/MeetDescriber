@@ -112,8 +112,10 @@ class SpectrumWidget:
                 self._buf = self._buf[-max_bytes:]
 
     def set_format(self, rate: int, channels: int) -> None:
-        self._rate = rate
-        self._channels = channels
+        """Вызывается из потока захвата перед первым кадром записи."""
+        with self._lock:
+            self._rate = rate
+            self._channels = channels
 
     # ── Окно ────────────────────────────────────────────────────────────────
 

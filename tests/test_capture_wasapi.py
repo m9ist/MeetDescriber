@@ -139,6 +139,9 @@ def record(tmp_path, monkeypatch):
         cap.on_loopback_problem = result.loopback_problems.append
         cap.on_drift_warning = result.drift_warnings.append
         cap.on_error = result.errors.append
+        result.events = []
+        cap.on_format = lambda rate, channels: result.events.append(("format", rate, channels))
+        cap.on_audio_frame = lambda raw: result.events.append("frame")
         cap.start()
         time.sleep(seconds)
         cap.stop()
@@ -158,6 +161,16 @@ def test_recording_with_mic_and_system_sound_raises_no_alarms(record):
     assert result.errors == []
     assert result.saved_sec > 0.8
     assert (result.mic_problems, result.loopback_problems, result.drift_warnings) == ([], [], [])
+
+
+def test_frame_format_is_announced_before_the_first_frame(record):
+    # Спектр разбирает кадры по этому формату; узнай он его позже кадров —
+    # копил бы их без предела (см. App: on_format).
+    result = record(0.3)
+
+    assert result.events[0] == ("format", RATE, 2)
+    assert result.events.count(("format", RATE, 2)) == 1
+    assert "frame" in result.events
 
 
 def test_saved_chunks_go_to_quality_scoring(record):

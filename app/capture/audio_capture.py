@@ -123,6 +123,9 @@ class AudioCapture:
         self.on_audio_stopped: Optional[OnAudioStopped] = None
         self.on_error: Optional[OnError] = None
         self.on_audio_frame: Optional[Callable[[bytes], None]] = None
+        # on_format(rate, channels): формат кадров on_audio_frame; зовётся из потока
+        # захвата до первого кадра, как только формат известен.
+        self.on_format: Optional[Callable[[int, int], None]] = None
         # on_drift_warning(drift_seconds): срабатывает когда mic отстаёт от
         # loopback больше чем DRIFT_WARN_THRESHOLD_SEC. Симптом hyper-блокирующего
         # mic_stream.read() — другое приложение держит mic exclusive, либо
@@ -274,6 +277,8 @@ class AudioCapture:
             device = self._find_wasapi_loopback(pa, device_index)
             self._rate = int(device["defaultSampleRate"])
             self._channels = min(int(device["maxInputChannels"]), 2)
+            if self.on_format:
+                self.on_format(self._rate, self._channels)
             # До открытия стримов: запуск процесса в середине записи задержал бы
             # поток захвата, а к первому чанку worker успевает загрузить модель.
             self._quality = QualityScorer(self._note_quality)
@@ -668,6 +673,8 @@ class AudioCapture:
 
         self._rate = 48000
         self._channels = 2
+        if self.on_format:
+            self.on_format(self._rate, self._channels)
         frames_per_chunk = int(self._rate * config.CHUNK_DURATION_SEC)
         tap_sample_size = 2 * self._channels  # bytes на фрейм
 
