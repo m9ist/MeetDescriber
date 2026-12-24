@@ -14,13 +14,14 @@ Mac:     Core Audio Tap (через audiotee) + микрофон (микс)
 """
 from __future__ import annotations
 
-import struct
 import threading
 import time
 import wave
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable, Optional
+
+import numpy as np
 
 import config
 
@@ -618,7 +619,7 @@ class AudioCapture:
                 if mic_idx is not None:
                     # Не больше одного чанка за раз: после дополнения тишиной
                     # mc_buf может держать минуту — один огромный чанк надолго
-                    # заберёт GIL в pure-python _mix_audio.
+                    # займёт поток захвата в _mix_audio.
                     mc_take = len(mc_buf) if final else min(
                         len(mc_buf), frames_per_chunk * mc_sample_size)
                     mc_data = bytes(mc_buf[:mc_take])
@@ -839,32 +840,36 @@ class AudioCapture:
 
 
 def _mix_audio(lb: bytes, mc: bytes, lb_ch: int, mc_ch: int) -> bytes:
-    """Mix loopback + mic (int16 PCM). Handles mono/stereo and length mismatch."""
+    """Mix loopback + mic (int16 PCM). Handles mono/stereo and length mismatch.
+
+    На numpy, а не циклом: чанк сводится в потоке захвата, и на чистом Python
+    10 секунд сводились ~0.2 с. Микрофон в это время не читался, PortAudio терял
+    его кадры, и каждый чанк выходил на 0.27 с короче настоящего времени.
+    """
     lb_frames = len(lb) // (2 * lb_ch)
     mc_frames = len(mc) // (2 * mc_ch)
     n_frames = max(lb_frames, mc_frames)
     if n_frames == 0:
         return b""
-    # Дополняем тишиной более короткий поток
-    lb_pad = lb + bytes((n_frames - lb_frames) * lb_ch * 2)
-    mc_pad = mc + bytes((n_frames - mc_frames) * mc_ch * 2)
-    lb_samples = struct.unpack(f"<{n_frames * lb_ch}h", lb_pad)
-    mc_samples = struct.unpack(f"<{n_frames * mc_ch}h", mc_pad)
-    result = []
-    for i in range(n_frames):
-        for c in range(lb_ch):
-            lb_val = lb_samples[i * lb_ch + c]
-            mc_val = mc_samples[i * mc_ch + min(c, mc_ch - 1)]
-            result.append(max(-32768, min(32767, lb_val + mc_val)))
-    return struct.pack(f"<{len(result)}h", *result)
+    # Более короткий поток дополняется тишиной. Сумма в int32: два int16 в сумме
+    # выходят за int16, обрезать надо после сложения.
+    mixed = np.zeros((n_frames, lb_ch), dtype=np.int32)
+    mixed[:lb_frames] += np.frombuffer(
+        lb, dtype="<i2", count=lb_frames * lb_ch).reshape(lb_frames, lb_ch)
+    mc_samples = np.frombuffer(
+        mc, dtype="<i2", count=mc_frames * mc_ch).reshape(mc_frames, mc_ch)
+    # Каналу c loopback достаётся канал c микрофона, а если у микрофона их меньше —
+    # последний.
+    mixed[:mc_frames] += mc_samples[:, [min(c, mc_ch - 1) for c in range(lb_ch)]]
+    return np.clip(mixed, -32768, 32767).astype("<i2").tobytes()
 
 
 def _calc_rms(raw: bytes) -> float:
     count = len(raw) // 2
     if count == 0:
         return 0.0
-    samples = struct.unpack(f"<{count}h", raw)
-    return (sum(v * v for v in samples) / count) ** 0.5
+    samples = np.frombuffer(raw, dtype="<i2", count=count).astype(np.float64)
+    return float(np.sqrt(np.mean(samples * samples)))
 
 
 def _save_wav(path: Path, raw: bytes, rate: int, channels: int, sampwidth: int) -> None:
