@@ -59,15 +59,6 @@ def _rotate_if_big(path: Path) -> None:
         pass  # файл занят другим инстансом — пишем дальше в тот же
 
 
-_rotate_if_big(_LOG_PATH)
-_rotate_if_big(config.ROOT_DIR / "app.err.log")  # stderr от лончера
-
-# faulthandler пишет напрямую через OS write() — работает даже при SIGABRT.
-# Направляем в app.log чтобы трейсбек был там, а не только в терминале.
-_fault_log = open(_LOG_PATH, "a", buffering=1)
-faulthandler.enable(file=_fault_log)
-
-
 class _FlushFileHandler(logging.FileHandler):
     """FileHandler с немедленным flush — критично когда процесс падает с SIGABRT."""
     def emit(self, record):
@@ -75,29 +66,9 @@ class _FlushFileHandler(logging.FileHandler):
         self.flush()
 
 
-_handlers: list[logging.Handler] = [_FlushFileHandler(_LOG_PATH, encoding="utf-8")]
-# Дублировать лог в stderr есть смысл только когда там терминал (запуск руками:
-# python -m app.main). Под лончером stderr перенаправлен в app.err.log, и такой
-# handler превращал бы его во вторую полную копию app.log; нужны там только
-# сообщения, до логгера не доходящие — traceback'и уровня интерпретатора.
-try:
-    _stderr_is_tty = bool(sys.stderr and sys.stderr.isatty())
-except (AttributeError, ValueError):
-    _stderr_is_tty = False
-if _stderr_is_tty:
-    _handlers.append(logging.StreamHandler(sys.stderr))
-
-logging.basicConfig(
-    level=logging.DEBUG,
-    format="%(asctime)s %(levelname)-8s %(name)s: %(message)s",
-    handlers=_handlers,
-)
 log = logging.getLogger("app")
-log.info("=== app start ===")
-
-# Подавляем DEBUG-спам от numba/httpcore — захламляет лог
-for _noisy in ("numba", "httpcore", "httpx", "urllib3"):
-    logging.getLogger(_noisy).setLevel(logging.WARNING)  # первая запись сразу при старте
+# Файл дампа faulthandler и консольных событий. Открывается в _init_process().
+_fault_log = None
 
 
 # ── Наблюдаемость выхода ──────────────────────────────────────────────────────
@@ -108,9 +79,6 @@ for _noisy in ("numba", "httpcore", "httpx", "urllib3"):
 # каждый вариант смерти оставляет след.
 # На Mac выход идёт через os._exit(0) (сознательно, иначе crash reporter), поэтому
 # ни atexit, ни finally в main() там не срабатывают — всё это про Windows.
-
-atexit.register(lambda: log.warning("=== app exit (atexit) pid=%s ===", os.getpid()))
-
 
 def _thread_excepthook(args) -> None:
     """Необработанное исключение в фоновом потоке.
@@ -127,13 +95,14 @@ def _thread_excepthook(args) -> None:
     )
 
 
-threading.excepthook = _thread_excepthook
-
 if sys.platform == "win32":
-    # Процесс консольный (python.exe со скрытым окном), поэтому при logoff,
-    # shutdown или закрытии консоли Windows шлёт CTRL_*-событие и гасит его
-    # штатно — ни fault'а, ни отчёта WER. Пишем прямо в файл дампа, минуя
-    # logging: на этом этапе handler'ы уже могут не отработать.
+    # Процесс консольный (python.exe со скрытым окном), поэтому при закрытии
+    # консоли Windows шлёт CTRL_*-событие и гасит его штатно — ни fault'а, ни
+    # отчёта WER. Пишем прямо в файл дампа, минуя logging: на этом этапе
+    # handler'ы уже могут не отработать.
+    # Logoff и shutdown сюда НЕ приходят: у процесса, загрузившего user32.dll
+    # (tkinter, pystray), Windows не вызывает консольный обработчик на
+    # CTRL_LOGOFF и CTRL_SHUTDOWN. Их ловит App._on_session_ending.
     import ctypes as _ctypes
     from ctypes import wintypes as _wintypes
 
@@ -156,7 +125,61 @@ if sys.platform == "win32":
     # освобождённую память.
     _CONSOLE_CTRL_HANDLER = _ctypes.WINFUNCTYPE(
         _wintypes.BOOL, _wintypes.DWORD)(_on_console_ctrl)
-    _ctypes.windll.kernel32.SetConsoleCtrlHandler(_CONSOLE_CTRL_HANDLER, True)
+
+
+def _init_process() -> None:
+    """Открывает app.log и вешает на процесс обработчики выхода.
+
+    Вызывается только когда модуль запущен как приложение (python -m app.main).
+    Раньше всё это выполнялось при импорте, и любой `import app.main` — проверка
+    импорта из Контракта репы, разовый скрипт — дописывал в боевой app.log свои
+    «=== app start ===» и «app exit» посреди работающего приложения. Разбор смерти
+    приложения по логу на таких ложных стартах врёт.
+    """
+    global _fault_log
+
+    _rotate_if_big(_LOG_PATH)
+    _rotate_if_big(config.ROOT_DIR / "app.err.log")  # stderr от лончера
+
+    # faulthandler пишет напрямую через OS write() — работает даже при SIGABRT.
+    # Направляем в app.log чтобы трейсбек был там, а не только в терминале.
+    _fault_log = open(_LOG_PATH, "a", buffering=1)
+    faulthandler.enable(file=_fault_log)
+
+    handlers: list[logging.Handler] = [_FlushFileHandler(_LOG_PATH, encoding="utf-8")]
+    # Дублировать лог в stderr есть смысл только когда там терминал (запуск руками:
+    # python -m app.main). Под лончером stderr перенаправлен в app.err.log, и такой
+    # handler превращал бы его во вторую полную копию app.log; нужны там только
+    # сообщения, до логгера не доходящие — traceback'и уровня интерпретатора.
+    try:
+        stderr_is_tty = bool(sys.stderr and sys.stderr.isatty())
+    except (AttributeError, ValueError):
+        stderr_is_tty = False
+    if stderr_is_tty:
+        handlers.append(logging.StreamHandler(sys.stderr))
+
+    logging.basicConfig(
+        level=logging.DEBUG,
+        format="%(asctime)s %(levelname)-8s %(name)s: %(message)s",
+        handlers=handlers,
+    )
+    log.info("=== app start ===")  # первая запись сразу при старте
+
+    # Подавляем DEBUG-спам от numba/httpcore — захламляет лог. faster_whisper —
+    # это оценка качества чанков: две-три строки на каждый чанк записи, половина
+    # всего app.log.
+    for noisy in ("numba", "httpcore", "httpx", "urllib3", "faster_whisper"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+
+    atexit.register(lambda: log.warning("=== app exit (atexit) pid=%s ===", os.getpid()))
+    threading.excepthook = _thread_excepthook
+    if sys.platform == "win32":
+        _ctypes.windll.kernel32.SetConsoleCtrlHandler(_CONSOLE_CTRL_HANDLER, True)
+
+
+# До тяжёлых импортов ниже: faulthandler должен поймать и падение при импорте.
+if __name__ == "__main__":
+    _init_process()
 
 from app.storage.db import init_db, get_conn, update_session, update_job_paths
 from app.storage.file_manager import rename_session_docs
@@ -208,6 +231,9 @@ class App:
         self._root.withdraw()
         self._root.title("for_meets")
         self._root.report_callback_exception = self._on_tk_error
+        if config.IS_WINDOWS:
+            # Tk отдаёт WM_QUERYENDSESSION этим протоколом, в том числе скрытому root.
+            self._root.protocol("WM_SAVE_YOURSELF", self._on_session_ending)
         notifications.set_root(self._root)
         notifications.set_schedule(self._schedule)
         dialogs.set_schedule(self._schedule)
@@ -493,6 +519,18 @@ class App:
         except Exception:
             log.error("heartbeat error", exc_info=True)
         self._schedule(self._heartbeat, HEARTBEAT_INTERVAL_MS)
+
+    def _on_session_ending(self) -> None:
+        """Windows спросил, можно ли завершить сеанс: logoff, выключение, перезагрузка.
+
+        Без этой записи такой конец не оставлял следа: консольный обработчик на
+        logoff и shutdown не вызывается (см. _on_console_ctrl), atexit не
+        срабатывает. Три перезагрузки осени 2026 выглядели в логе как «убит извне».
+        Это запрос, а не само завершение — сеанс ещё могут отменить, поэтому
+        здесь только запись. Завершили или нет, видно по heartbeat после неё.
+        """
+        log.warning("=== Windows завершает сеанс (WM_QUERYENDSESSION) pid=%s ===",
+                    os.getpid())
 
     def _schedule(self, fn, delay_ms: int = 0) -> None:
         """Thread-safe планировщик для tkinter-операций с опциональной задержкой.
