@@ -224,8 +224,10 @@ class SpectrumWidget:
         if count < 64:
             return [0.0] * N_BARS
 
-        # Распаковываем только первый канал
-        samples = struct.unpack(f"<{count * ch}h", data)
+        # Распаковываем только первый канал. Буфер не всегда кратен кадру: пока
+        # loopback молчит, захват шлёт сюда моно-кадры микрофона, а ch остаётся 2 —
+        # неполный хвост отбрасываем, иначе unpack падает с struct.error.
+        samples = struct.unpack(f"<{count * ch}h", data[: count * ch * 2])
         mono = np.array(samples[::ch], dtype=np.float32) / 32768.0
 
         # Берём последние BUFFER_FRAMES семплов
