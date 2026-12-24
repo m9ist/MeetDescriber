@@ -137,6 +137,10 @@ class AudioCapture:
         # замолчал). Каждый вид проблемы — не больше одного раза за запись.
         self.on_mic_problem: Optional[Callable[[str], None]] = None
         self._mic_problems_reported: set[str] = set()
+        # on_loopback_problem(text): посреди записи перестал записываться системный
+        # звук (Windows). Не больше одного раза за запись.
+        self.on_loopback_problem: Optional[Callable[[str], None]] = None
+        self._loopback_problem_reported = False
 
         self._recording = False
         self._audio_active = False
@@ -166,6 +170,7 @@ class AudioCapture:
         self._audio_active = False
         self._chunk_index = 0
         self._mic_problems_reported.clear()
+        self._loopback_problem_reported = False
         self._thread = threading.Thread(
             target=self._capture_loop,
             args=(device_index,),
@@ -222,6 +227,23 @@ class AudioCapture:
                 self.on_mic_problem(text)
             except Exception:
                 log.exception("on_mic_problem callback failed")
+
+    def _report_loopback_problem(self) -> None:
+        """Сообщает, что системный звук перестал записываться — один раз за запись."""
+        import logging
+        log = logging.getLogger(__name__)
+        if self._loopback_problem_reported:
+            return
+        self._loopback_problem_reported = True
+        log.warning("loopback problem: системный звук перестал записываться")
+        if self.on_loopback_problem:
+            try:
+                self.on_loopback_problem(
+                    "Звук собеседников перестал записываться — дальше пишется только "
+                    "микрофон. Проверь устройство вывода и перезапусти запись."
+                )
+            except Exception:
+                log.exception("on_loopback_problem callback failed")
 
     def _capture_loop(self, device_index: Optional[int]) -> None:
         try:
@@ -300,6 +322,14 @@ class AudioCapture:
                                 lb_raw.extend(bytes(silence_frames * self._channels * 2))
                             lb_raw.extend(data)
                     except OSError:
+                        # Стрим снаружи не трогают, пока reader жив, поэтому ошибка
+                        # чтения посреди записи — это пропавшее устройство вывода.
+                        # Раньше reader выходил молча, и до конца встречи писался
+                        # один микрофон.
+                        if self._recording:
+                            log.warning("loopback read failed — reader выходит",
+                                        exc_info=True)
+                            self._report_loopback_problem()
                         break
 
             lb_thread = threading.Thread(target=_lb_reader, daemon=True, name="lb-reader")
@@ -338,21 +368,32 @@ class AudioCapture:
                         # подошла и последняя.
                         if try_rate == try_rates[-1]:
                             log.warning("mic open failed at %dHz", try_rate, exc_info=True)
+                            self._report_mic_problem(
+                                "open_failed",
+                                f"Не удалось открыть «{mic_dev['name']}» — пишется только "
+                                f"звук собеседников. Переподключи микрофон и перезапусти "
+                                f"запись.",
+                            )
                         else:
                             log.debug("mic open failed at %dHz: %s", try_rate, e)
                         mic_stream = None
+            else:
+                self._report_mic_problem(
+                    "not_found",
+                    "В системе нет микрофона — пишется только звук собеседников.",
+                )
 
             mc_raw = bytearray()   # сырые байты mic за текущий чанк
             frames_buffered = 0    # по числу mic-фреймов (определяет длительность)
 
             def _flush_chunk():
                 """Смешивает накопленные lb_raw + mc_raw и сохраняет чанк."""
-                with lb_lock:
-                    lb_bytes = bytes(lb_raw)
-                    del lb_raw[:]
                 mc_bytes = bytes(mc_raw)
                 mc_raw.clear()
                 if mic_stream is not None:
+                    with lb_lock:
+                        lb_bytes = bytes(lb_raw)
+                        del lb_raw[:]
                     lb_frames_raw = len(lb_bytes) // (2 * self._channels)
                     mc_frames_raw = len(mc_bytes) // (2 * mic_channels)
                     diff = lb_frames_raw - mc_frames_raw
@@ -364,11 +405,15 @@ class AudioCapture:
                     # Алерт: mic отстаёт от loopback >5 сек → значит mic блокировался
                     # дольше нормы (другая программа держит mic exclusive / USB lag).
                     # Throttling: не чаще раза в 60 сек на сессию.
-                    if diff_sec < -DRIFT_WARN_THRESHOLD_SEC:
-                        # Короче оказался loopback, а не mic: системный звук не
-                        # поступал (read() стоял в тишине — тихий поток не открылся).
-                        # Микрофон тут ни при чём; раньше и на это показывался toast
-                        # «Микрофон лагает» — 14 ложных из 25 за осень 2026.
+                    if diff_sec < -DRIFT_WARN_THRESHOLD_SEC and silence_stream is not None:
+                        # Короче оказался loopback, хотя тихий поток открыт и loopback
+                        # обязан идти и в тишине: значит, он встал.
+                        self._report_loopback_problem()
+                    elif diff_sec < -DRIFT_WARN_THRESHOLD_SEC:
+                        # Тихий поток не открылся, и read() стоял в тишине: системный
+                        # звук не поступал. Микрофон тут ни при чём; раньше и на это
+                        # показывался toast «Микрофон лагает» — 14 ложных из 25 за
+                        # осень 2026.
                         log.info("loopback короче mic на %.1f с (lb=%d, mc=%d frames) — "
                                  "системный звук не поступал",
                                  -diff_sec, lb_frames_raw, mc_frames_raw)
@@ -390,7 +435,11 @@ class AudioCapture:
                     lb_bytes = lb_bytes[: mc_frames_count * self._channels * 2]
                     mixed = _mix_audio(lb_bytes, mc_bytes, self._channels, mic_channels)
                 else:
-                    mixed = lb_bytes
+                    # Без микрофона кадры loopback уже перенесены в mc_raw основным
+                    # циклом, а в lb_raw лежат ещё не перенесённые — их не трогаем.
+                    # Раньше сохранялся как раз этот остаток, а перенесённое
+                    # выбрасывалось: от записи без микрофона оставались доли секунды.
+                    mixed = mc_bytes
                 if mixed:
                     self._process_chunk(mixed)
 

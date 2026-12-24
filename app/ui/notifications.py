@@ -158,6 +158,12 @@ def mic_problem(text: str) -> None:
     _schedule(lambda: _show_alert("⚠ Микрофон не записывается", text))
 
 
+def loopback_problem(text: str) -> None:
+    """Toast «Системный звук не записывается». Вызывается из audio_capture (любой
+    поток), когда посреди записи пропало устройство вывода или встал loopback."""
+    _schedule(lambda: _show_alert("⚠ Системный звук не записывается", text))
+
+
 # ── Алерт: звук плохо распознаётся ───────────────────────────────────────────
 
 def quality_low() -> None:
