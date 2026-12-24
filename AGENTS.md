@@ -36,8 +36,8 @@ Single-context: один `GLOSSARY.md` в корне, решения в `docs/ad
 
 - На 2026-12-23 pyflakes выдаёт 15 замечаний и код 1 на чистом дереве. Требование к Таске: новых не добавлять.
 - pytest и pyflakes ставятся отдельно: `pip install -r requirements-dev.txt`.
-- Тесты идут около 15 секунд, сеть и настоящие модели не нужны: вместо агентов работает `tests/fake_agent.py`.
-- Проверка импорта создаёт `app.log` в корне, git его игнорирует.
+- Тесты идут около 25 секунд, сеть и настоящие модели не нужны: вместо агентов работает `tests/fake_agent.py`.
+- Импорт `app.main` в `app.log` не пишет: лог и обработчики процесса открывает `_init_process()`, только при запуске `python -m app.main`. Держит это `tests/test_main_import.py`.
 - `python setup.py` сюда не входит: это ручная диагностика звука, моделей и Chrome на живой машине.
 
 ### Выкат
@@ -169,6 +169,8 @@ VRAM освобождается автоматически при exit worker'а
 
 **Диаризация: `embedding_batch_size = 4` + лимит VRAM 0.4** (`diarize_worker.EMBEDDING_BATCH_SIZE` / `VRAM_FRACTION`). При батче 8 и 32 cuDNN берёт под свёртку ~8.7 ГБ рабочей памяти — на 12 ГБ карте запаса нет, и когда VRAM занята чем-то ещё, она переливается в системную RAM: GPU 100% при ~60 Вт, диаризация в десятки раз медленнее (29.10; в другие дни батч 32 проходил). Лимит доли VRAM заставляет cuDNN отбросить прожорливый план независимо от батча. Worker пишет `VRAM peak` в лог.
 
+**Диаризация грузит пайплайн из локального кэша HF** (`diarize_worker._load_pipeline`): по имени репозитория `from_pretrained` на каждом запуске ходил на huggingface.co. В сеть — только если кэша нет. Уровень лога worker'а — `INFO`: его stderr целиком уходит в `app.log`.
+
 ### Пауза / остановка worker'ов
 `app/processing/worker_control.ProcessControl` — один на запуск пайплайна; backend'ы регистрируют свой Popen через `with control.attached(proc)`. Кнопки статус-окна:
 - «Пауза» — `NtSuspendProcess` (Win) / `SIGSTOP` (Mac): CPU/GPU свободны, **VRAM и RAM остаются заняты** до продолжения или остановки. Между этапами поток пайплайна ждёт в `check_cancel()`, следующий worker не стартует
@@ -209,6 +211,9 @@ Loopback читает отдельный поток `lb-reader`, микрофо�
 - `self._recording` сбрасывается в том же `finally`: иначе после исключения reader крутится вечно, а `is_recording` остаётся `True` и следующая запись не стартует
 - `stop()` блокирует до ~15 с, поэтому `App._stop_capture_async` зовёт его в фоновом потоке `capture-stop`: Tk не замерзает, а спектр показывает «ЗАВЕРШАЮ · <этап> · N с» (этап — `AudioCapture.stop_stage`), потом «✓ завершена» или «⚠ с зависанием». Пока флаг `App._stopping` поднят, новая запись откладывается в `App._pending_start` и стартует по окончании остановки; `_on_quit` дожидается потока `capture-stop`
 
+### Capture: в потоке захвата ничего медленного
+Чанк сводится и сохраняется в потоке захвата, микрофон в это время не читается, а PortAudio его кадры не держит. Сведение на чистом Python (~0.25 с на чанк) стоило 0.27 с звука на каждом 10-секундном чанке — 2.7% всей записи. Сейчас `_mix_audio` и `_calc_rms` на numpy; время на полном чанке держит `tests/test_audio_capture.py`. Признак возврата проблемы — в `flush:` loopback стабильно длиннее микрофона на десятые доли секунды.
+
 ### Capture: drift warning
 В `_flush_chunk` логируем разницу loopback↔mic. При `|diff| > DRIFT_WARN_THRESHOLD_SEC = 5.0` срабатывает `on_drift_warning(drift_sec)` → toast «⚠ Микрофон лагает». Throttling 60 сек. Симптом: другое приложение держит mic в exclusive mode, USB-драйвер тормозит.
 
@@ -217,7 +222,8 @@ Loopback читает отдельный поток `lb-reader`, микрофо�
 
 - `atexit` + `finally` в `main()` + отдельные ветки `SystemExit`/`KeyboardInterrupt` (это `BaseException`, они проходили мимо `except Exception`)
 - `threading.excepthook` → `log.critical`: падение фонового потока больше не молчит
-- `SetConsoleCtrlHandler` (Windows): процесс консольный, при logoff/shutdown Windows гасит его штатно — без fault'а и WER. Событие пишется прямо в файл дампа, минуя logging
+- `SetConsoleCtrlHandler` (Windows): ловит закрытие консоли. Событие пишется прямо в файл дампа, минуя logging. Logoff и shutdown сюда **не приходят**: у процесса, загрузившего `user32.dll` (tkinter, pystray), Windows консольный обработчик на них не вызывает — за осень 2026 три перезагрузки не оставили ни одной записи
+- `App._on_session_ending` (Windows): Tk отдаёт `WM_QUERYENDSESSION` протоколом `WM_SAVE_YOURSELF`, в том числе скрытому root. Это запрос, а не само завершение — сеанс могут отменить, поэтому там только запись в лог
 - heartbeat раз в 5 минут (`HEARTBEAT_INTERVAL_MS`) со состоянием потоков трея и моста
 
 Как читать лог при следующем исчезновении:
@@ -226,7 +232,8 @@ Loopback читает отдельный поток `lb-reader`, микрофо�
 |---|---|
 | heartbeat идёт, иконки нет | умер поток pystray → рядом `tray thread died` + traceback потока |
 | heartbeat обрывается, затем `run() returned` + `atexit` | штатный выход |
-| heartbeat обрывается, есть `ConsoleCtrlEvent …` | Windows погасил процесс (logoff/shutdown/закрытие консоли) |
+| heartbeat обрывается, перед этим `Windows завершает сеанс` | logoff, выключение или перезагрузка |
+| heartbeat обрывается, есть `ConsoleCtrlEvent …` | закрыли консоль процесса |
 | heartbeat обрывается, дальше ничего | убит извне (`TerminateProcess`, снятие в диспетчере задач) |
 | heartbeat обрывается, есть дамп faulthandler | краш в C-коде |
 
@@ -243,6 +250,7 @@ Loopback читает отдельный поток `lb-reader`, микрофо�
 - `init_db()` сбрасывает зависшие `processing` → `pending` при старте
 - LLM-промпты сохраняются в `*_analysis_prompt.md` / `*_followup_prompt.md` для ручного перезапуска
 - `ClaudeManualDialog` показывается **всегда** на этапах анализа и follow-up (не как fallback, а основной путь). Агент и модель — на кнопке «Запустить», во время работы она становится «Остановить». Остальное под «Ещё»: «Скопировать промпт», «Скопировать команду», «Открыть CMD», «Этап выполнен»
+- «Закрыть окно» в окне этапа — отмена, а не ошибка: `PipelineCancelledError`, задание остаётся в статусе, с которого его можно продолжить
 - `sqlite3.Row` → всегда конвертировать в `dict()` перед `.get()`
 - Шаблоны промптов — в `prompts.py` (функции `build_analysis_prompt()` / `build_followup_prompt()`)
 - quality-модель (whisper-tiny) на CPU — CUDA context crash из ThreadPoolExecutor
