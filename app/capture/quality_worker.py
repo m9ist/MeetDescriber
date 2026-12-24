@@ -46,7 +46,14 @@ def main() -> None:
     from faster_whisper import WhisperModel
     # CPU: tiny-модель быстрая, а видеокарта во время записи может быть занята
     # обработкой прошлой встречи.
-    model = WhisperModel("tiny", device="cpu", compute_type="int8")
+    # Сначала из локального кэша: по имени модели faster-whisper на каждом старте
+    # сверяется с huggingface.co, а worker стартует на каждую запись.
+    try:
+        model = WhisperModel("tiny", device="cpu", compute_type="int8",
+                             local_files_only=True)
+    except Exception:
+        logging.warning("whisper-tiny нет в локальном кэше — качаю", exc_info=True)
+        model = WhisperModel("tiny", device="cpu", compute_type="int8")
     print("READY", flush=True)
 
     for line in sys.stdin:

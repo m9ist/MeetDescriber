@@ -67,12 +67,14 @@ def test_rms():
     assert _calc_rms(pcm([-32768] * 8)) == pytest.approx(32768.0)
 
 
-def test_full_chunk_is_mixed_faster_than_one_mic_read():
+def test_full_chunk_is_mixed_in_milliseconds():
     """Чанк сводится в потоке захвата, и микрофон в это время не читается.
 
     На чистом Python сведение 10 секунд шло ~0.2 с — кадры микрофона за это время
     PortAudio терял, и каждый чанк выходил на 0.27 с короче настоящего времени.
-    Порог с запасом: один read микрофона — 10.7 мс, сведение на numpy — около 1 мс.
+    На numpy — около 4 мс, меньше одного read микрофона (10.7 мс). Порог — два
+    чтения: запас на занятую машину, а возврат к циклу на Python он ловит с
+    десятикратным разрывом.
     """
     rng = np.random.default_rng(0)
     frames = 160_000                    # 10 с при 16 кГц
@@ -85,7 +87,7 @@ def test_full_chunk_is_mixed_faster_than_one_mic_read():
         _calc_rms(_mix_audio(lb, mc, 2, 1))
         best = min(best, time.perf_counter() - t0)
 
-    assert best < 0.05
+    assert best < 0.02
 
 
 # ── Предупреждение о плохом звуке ────────────────────────────────────────────
@@ -133,6 +135,19 @@ def test_series_is_found_when_scores_arrive_out_of_order(recording):
     for idx in (0, 2, 1):
         recording._note_quality(idx, BAD)
     assert recording.warned == [1]
+
+
+def test_series_survives_chunks_that_were_never_scored(recording):
+    # Worker отстал, и часть чанков оценку не получила: пропуски серию не рвут.
+    for idx in (0, 3, 7):
+        recording._note_quality(idx, BAD)
+    assert recording.warned == [7]
+
+
+def test_good_chunk_between_bad_ones_breaks_the_series(recording):
+    for idx, score in ((0, BAD), (3, BAD), (5, GOOD), (7, BAD), (9, BAD)):
+        recording._note_quality(idx, score)
+    assert recording.warned == []
 
 
 def test_no_warning_after_recording_stopped(recording):

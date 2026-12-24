@@ -131,7 +131,7 @@ class AudioCapture:
         self._last_drift_warn_t: float = 0.0  # для throttling уведомлений
         # Оценки приходят из двух потоков пула и не по порядку чанков.
         self._quality_lock = threading.Lock()
-        self._low_quality_chunks: set[int] = set()
+        self._quality_scores: dict[int, float] = {}
         self._last_quality_warn_t: Optional[float] = None
         # on_mic_problem(text): микрофон не пишется (не найден / не открылся /
         # замолчал). Каждый вид проблемы — не больше одного раза за запись.
@@ -269,14 +269,14 @@ class AudioCapture:
         lb_thread: Optional[threading.Thread] = None
         loopback_stream = None
         silence_stream = None
-        # До открытия стримов: запуск процесса в середине записи задержал бы поток
-        # захвата, а к первому чанку worker успевает загрузить модель.
-        self._quality = QualityScorer(self._note_quality)
         mic_stream = None
         try:
             device = self._find_wasapi_loopback(pa, device_index)
             self._rate = int(device["defaultSampleRate"])
             self._channels = min(int(device["maxInputChannels"]), 2)
+            # До открытия стримов: запуск процесса в середине записи задержал бы
+            # поток захвата, а к первому чанку worker успевает загрузить модель.
+            self._quality = QualityScorer(self._note_quality)
             frames_per_chunk = int(self._rate * config.CHUNK_DURATION_SEC)
             frames_per_read = 512
             # Таймаут ожидания loopback-данных: 2 периода чтения.
@@ -522,7 +522,8 @@ class AudioCapture:
             self._loopback_stream = None
             self._mic_stream = None
             # И здесь, а не только в stop(): захват может кончиться по исключению.
-            self._quality.close()
+            if self._quality is not None:
+                self._quality.close()
 
             # lb-reader может стоять внутри loopback_stream.read(): PortAudio
             # блокирует чтение, пока в системе тишина. Закрыть стрим или
@@ -998,19 +999,27 @@ class AudioCapture:
         Один плохой чанк — норма: на обычной встрече таких 7%. Серия из
         QUALITY_LOW_CHUNKS подряд — шум или рвущийся звук. Тихий звук, клиппинг
         и тишину эта оценка не ловит (замер 24.12, см. config).
+
+        «Подряд» — среди оценённых: когда worker отстаёт, часть чанков оценку не
+        получает вовсе (QualityScorer.submit их пропускает), а отстаёт он как раз
+        на плохом звуке. По соседним номерам серия тогда не складывалась никогда.
         """
         import logging
         log = logging.getLogger(__name__)
         log.debug("quality: chunk %d score=%.2f", idx, score)
-        if score >= config.QUALITY_LOW_SCORE:
-            return
         need = config.QUALITY_LOW_CHUNKS
         with self._quality_lock:
-            self._low_quality_chunks.add(idx)
+            self._quality_scores[idx] = score
+            if score >= config.QUALITY_LOW_SCORE:
+                return
             # Оценка соседнего чанка могла прийти позже — смотрим все серии с idx.
+            scored = sorted(self._quality_scores)
+            pos = scored.index(idx)
             in_series = any(
-                all(i in self._low_quality_chunks for i in range(first, first + need))
-                for first in range(idx - need + 1, idx + 1)
+                all(self._quality_scores[i] < config.QUALITY_LOW_SCORE
+                    for i in scored[first:first + need])
+                for first in range(max(0, pos - need + 1), pos + 1)
+                if first + need <= len(scored)
             )
             now = time.monotonic()
             recently = (self._last_quality_warn_t is not None

@@ -24,6 +24,9 @@ _WORKER = Path(__file__).with_name("quality_worker.py")
 # советует, а запись в переполненный pipe остановила бы поток захвата.
 MAX_PENDING = 6
 
+# Сколько close() ждёт выхода worker'а после terminate().
+WORKER_EXIT_TIMEOUT_SEC = 2.0
+
 
 class QualityScorer:
     """Оценивает чанки записи в worker-процессе.
@@ -92,8 +95,15 @@ class QualityScorer:
         if proc is not None:
             try:
                 proc.terminate()
+                # Дожидаемся выхода: worker мог держать открытым файл чанка, а сразу
+                # за остановкой каталог записи могут удалять («Не записывать эту
+                # встречу») — занятый файл остался бы на диске.
+                proc.wait(timeout=WORKER_EXIT_TIMEOUT_SEC)
             except OSError:
                 pass  # уже завершился сам — этого и добивались
+            except subprocess.TimeoutExpired:
+                log.warning("worker оценки качества не вышел за %.0f с после terminate()",
+                            WORKER_EXIT_TIMEOUT_SEC)
 
     def _read(self, proc: subprocess.Popen) -> None:
         for line in proc.stdout:
