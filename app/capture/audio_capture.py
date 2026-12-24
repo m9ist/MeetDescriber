@@ -35,6 +35,9 @@ OnError = Callable[[Exception], None]
 # В норме diff ~ 0.2-0.3 сек; при mic-stuck — 50-120 сек.
 DRIFT_WARN_THRESHOLD_SEC = 5.0
 DRIFT_WARN_COOLDOWN_SEC = 60.0   # throttling, чтобы не спамить
+# Не чаще одного предупреждения о плохом звуке за это время: плохой звук длится
+# минутами, а сделать с ним можно одно и то же.
+QUALITY_WARN_COOLDOWN_SEC = 300.0
 
 # Сколько секунд mic может молчать (нет кадров или цифровая тишина), прежде чем
 # предупредить пользователя. Порог RMS ниже любого живого шума: у AirPods в
@@ -125,6 +128,10 @@ class AudioCapture:
         # USB-драйвер сваливается в throttling.
         self.on_drift_warning: Optional[Callable[[float], None]] = None
         self._last_drift_warn_t: float = 0.0  # для throttling уведомлений
+        # Оценки приходят из двух потоков пула и не по порядку чанков.
+        self._quality_lock = threading.Lock()
+        self._low_quality_chunks: set[int] = set()
+        self._last_quality_warn_t: Optional[float] = None
         # on_mic_problem(text): микрофон не пишется (не найден / не открылся /
         # замолчал). Каждый вид проблемы — не больше одного раза за запись.
         self.on_mic_problem: Optional[Callable[[str], None]] = None
@@ -845,7 +852,43 @@ class AudioCapture:
         if self.on_chunk_saved:
             self.on_chunk_saved(path, idx)
 
-        self._executor.submit(_evaluate_quality, path, idx, self.on_quality_low)
+        self._executor.submit(_evaluate_quality, path, idx, self._note_quality)
+
+    def _note_quality(self, idx: int, score: float) -> None:
+        """Принимает оценку чанка; зовёт on_quality_low на серии плохих подряд.
+
+        Один плохой чанк — норма: на обычной встрече таких 7%. Серия из
+        QUALITY_LOW_CHUNKS подряд — шум или рвущийся звук. Тихий звук, клиппинг
+        и тишину эта оценка не ловит (замер 24.12, см. config).
+        """
+        import logging
+        log = logging.getLogger(__name__)
+        log.debug("quality: chunk %d score=%.2f", idx, score)
+        if score >= config.QUALITY_LOW_SCORE:
+            return
+        need = config.QUALITY_LOW_CHUNKS
+        with self._quality_lock:
+            self._low_quality_chunks.add(idx)
+            # Оценка соседнего чанка могла прийти позже — смотрим все серии с idx.
+            in_series = any(
+                all(i in self._low_quality_chunks for i in range(first, first + need))
+                for first in range(idx - need + 1, idx + 1)
+            )
+            now = time.monotonic()
+            recently = (self._last_quality_warn_t is not None
+                        and now - self._last_quality_warn_t < QUALITY_WARN_COOLDOWN_SEC)
+            # После остановки записи предупреждать поздно: оценка идёт с отставанием.
+            if not in_series or recently or not self._recording:
+                return
+            self._last_quality_warn_t = now
+        log.warning("низкое качество звука: %d чанков подряд с оценкой ниже %.2f "
+                    "(последний — чанк %d, %.2f)",
+                    need, config.QUALITY_LOW_SCORE, idx, score)
+        if self.on_quality_low:
+            try:
+                self.on_quality_low(idx, score)
+            except Exception:
+                log.exception("on_quality_low callback failed")
 
 
 def _mix_audio(lb: bytes, mc: bytes, lb_ch: int, mc_ch: int) -> bytes:
@@ -905,7 +948,7 @@ def _evaluate_quality(path: Path, idx: int, callback: Optional[OnQualityLow]) ->
 
         score = sum(scores) / len(scores) if scores else 1.0
 
-        if score < config.QUALITY_THRESHOLD and callback:
+        if callback:
             callback(idx, score)
     except Exception:
         import logging

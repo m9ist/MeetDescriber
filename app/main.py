@@ -590,6 +590,7 @@ class App:
         self._capture.on_audio_frame = self._spectrum.push_frame
         self._capture.on_drift_warning = lambda d: notifications.mic_drift_warning(d)
         self._capture.on_mic_problem = notifications.mic_problem
+        self._capture.on_quality_low = lambda idx, score: notifications.quality_low()
         self._capture.start(device_index=device_index)
 
         # Обновляем формат в спектре после старта (rate/channels известны из потока)

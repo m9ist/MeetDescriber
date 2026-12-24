@@ -155,10 +155,22 @@ def _show_mic_drift(drift_sec: float) -> None:
 def mic_problem(text: str) -> None:
     """Toast «Микрофон не записывается». Вызывается из audio_capture (любой поток),
     когда mic не найден, не открылся или замолчал посреди записи."""
-    _schedule(lambda: _show_mic_problem(text))
+    _schedule(lambda: _show_alert("⚠ Микрофон не записывается", text))
 
 
-def _show_mic_problem(text: str) -> None:
+# ── Алерт: звук плохо распознаётся ───────────────────────────────────────────
+
+def quality_low() -> None:
+    """Toast «Плохо слышно». Вызывается из audio_capture (поток оценки качества),
+    когда несколько чанков подряд распознаются плохо: шум или рвётся звук."""
+    _schedule(lambda: _show_alert(
+        "⚠ Плохо слышно",
+        "Запись распознаётся плохо: шум или звук рвётся. "
+        "Проверьте микрофон и связь.",
+    ))
+
+
+def _show_alert(title: str, text: str) -> None:
     win = tk.Toplevel(_root)
     win.title("")
     win.resizable(False, False)
@@ -169,7 +181,7 @@ def _show_mic_problem(text: str) -> None:
     frame.pack(fill="both", expand=True)
 
     tk.Label(
-        frame, text="⚠ Микрофон не записывается",
+        frame, text=title,
         bg="#3a1f1f", fg="#ff8888",
         font=(config.UI_FONT, 11, "bold"),
         anchor="w",

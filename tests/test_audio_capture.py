@@ -9,7 +9,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app.capture.audio_capture import _calc_rms, _mix_audio  # noqa: E402
+import config  # noqa: E402
+from app.capture import audio_capture  # noqa: E402
+from app.capture.audio_capture import AudioCapture, _calc_rms, _mix_audio  # noqa: E402
 
 
 def pcm(samples) -> bytes:
@@ -84,3 +86,57 @@ def test_full_chunk_is_mixed_faster_than_one_mic_read():
         best = min(best, time.perf_counter() - t0)
 
     assert best < 0.05
+
+
+# ── Предупреждение о плохом звуке ────────────────────────────────────────────
+
+GOOD = 0.63     # медиана обычной встречи
+BAD = 0.30      # шум вровень с речью или рвущийся звук
+
+
+@pytest.fixture
+def recording(tmp_path):
+    """Идущая запись, которая копит срабатывания on_quality_low."""
+    cap = AudioCapture(session_dir=tmp_path)
+    cap._recording = True
+    cap.warned = []
+    cap.on_quality_low = lambda idx, score: cap.warned.append(idx)
+    yield cap
+    cap._executor.shutdown(wait=False)
+
+
+def test_single_bad_chunks_do_not_warn(recording):
+    # На обычной встрече плохой каждый четырнадцатый чанк — это не повод для тревоги.
+    for idx, score in enumerate([BAD, GOOD, BAD, BAD, GOOD, BAD]):
+        recording._note_quality(idx, score)
+    assert recording.warned == []
+
+
+def test_bad_chunks_in_a_row_warn_once(recording):
+    assert config.QUALITY_LOW_CHUNKS == 3
+    for idx in range(6):
+        recording._note_quality(idx, BAD)
+    # Предупреждение на третьем подряд; дальше молчим, пока не пройдёт пауза.
+    assert recording.warned == [2]
+
+
+def test_warns_again_after_cooldown(recording, monkeypatch):
+    for idx in range(3):
+        recording._note_quality(idx, BAD)
+    monkeypatch.setattr(audio_capture, "QUALITY_WARN_COOLDOWN_SEC", 0.0)
+    recording._note_quality(3, BAD)
+    assert recording.warned == [2, 3]
+
+
+def test_series_is_found_when_scores_arrive_out_of_order(recording):
+    # Оценку считают два потока: чанк 1 может досчитаться позже чанка 2.
+    for idx in (0, 2, 1):
+        recording._note_quality(idx, BAD)
+    assert recording.warned == [1]
+
+
+def test_no_warning_after_recording_stopped(recording):
+    recording._recording = False
+    for idx in range(3):
+        recording._note_quality(idx, BAD)
+    assert recording.warned == []
