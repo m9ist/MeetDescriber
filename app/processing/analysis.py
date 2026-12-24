@@ -10,6 +10,7 @@ import logging
 from pathlib import Path
 from typing import Callable, Optional
 
+from app.processing.worker_control import PipelineCancelledError
 from prompts import ANALYSIS_SYSTEM_PROMPT as SYSTEM_PROMPT
 from prompts import ANALYSIS_USER_TEMPLATE as USER_PROMPT_TEMPLATE
 
@@ -96,7 +97,10 @@ def write_analysis_md(
     result = ask_claude("анализ", prompt_path,
                         chat_prompt=chat_prompt, output_path=path)
     if result is None:
-        raise RuntimeError("Пользователь отменил генерацию анализа")
+        # Окно этапа закрыли без результата. Это решение пользователя, а не сбой:
+        # задание остаётся в статусе, с которого обработку можно продолжить. RuntimeError
+        # здесь писал в лог ERROR с трейсбеком и показывал «Ошибка» в статус-окне.
+        raise PipelineCancelledError("Пользователь отменил генерацию анализа")
     if result == "__STAGE_DONE__":
         log.info("Анализ: файл записан вручную, пропускаем запись → %s", path)
         cleanup_prompt(prompt_path)

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from app.processing.analysis import cleanup_prompt
+from app.processing.worker_control import PipelineCancelledError
 from prompts import FOLLOWUP_SYSTEM_PROMPT as SYSTEM_PROMPT
 from prompts import FOLLOWUP_USER_TEMPLATE as USER_PROMPT_TEMPLATE
 
@@ -71,7 +72,8 @@ def write_followup_md(
     result = ask_claude("follow-up", prompt_path,
                         chat_prompt=chat_prompt, output_path=path)
     if result is None:
-        raise RuntimeError("Пользователь отменил генерацию follow-up")
+        # Как в анализе: закрытое окно этапа — не ошибка.
+        raise PipelineCancelledError("Пользователь отменил генерацию follow-up")
     if result == "__STAGE_DONE__":
         log.info("Follow-up: файл записан вручную, пропускаем запись → %s", path)
         cleanup_prompt(prompt_path)
