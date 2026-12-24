@@ -18,12 +18,18 @@ import warnings
 import wave
 from pathlib import Path
 
+# INFO, а не DEBUG: весь stderr worker'а родитель переписывает в app.log, и на DEBUG
+# туда шли трейсбеки torio о ненайденном FFmpeg и трассировка httpcore — 13 тысяч
+# строк за четыре месяца при трёх-четырёх своих строках на запуск.
 logging.basicConfig(
-    level=logging.DEBUG,
+    level=logging.INFO,
     format="%(asctime)s %(levelname)-8s %(message)s",
     stream=sys.stderr,
 )
+logging.getLogger("httpx").setLevel(logging.WARNING)  # INFO на каждый запрос к HF
 log = logging.getLogger(__name__)
+
+PIPELINE_REPO = "pyannote/speaker-diarization-community-1"
 
 
 def _load_wav_as_tensor(path: Path):
@@ -110,6 +116,23 @@ EMBEDDING_BATCH_SIZE = 4
 VRAM_FRACTION = 0.4
 
 
+def _load_pipeline(Pipeline):
+    """Грузит пайплайн из локального кэша HF; в сеть идёт, только если кэша нет.
+
+    По имени репозитория from_pretrained на каждом запуске сверяет файлы с
+    huggingface.co — пять HEAD-запросов, около 3 с, и диаризация зависит от того,
+    доступен ли сейчас HF. Модель при этом давно лежит в кэше.
+    """
+    try:
+        from huggingface_hub import snapshot_download
+        return Pipeline.from_pretrained(
+            snapshot_download(PIPELINE_REPO, local_files_only=True))
+    except Exception:
+        log.warning("пайплайн из локального кэша не загрузился — иду на huggingface.co",
+                    exc_info=True)
+    return Pipeline.from_pretrained(PIPELINE_REPO)
+
+
 def main() -> None:
     if len(sys.argv) < 2:
         log.error("Usage: diarize_worker.py <wav_path>")
@@ -134,7 +157,7 @@ def main() -> None:
         from pyannote.audio import Pipeline
 
     log.info("loading pyannote pipeline...")
-    pipeline = Pipeline.from_pretrained("pyannote/speaker-diarization-community-1")
+    pipeline = _load_pipeline(Pipeline)
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     pipeline.to(torch.device(device))
