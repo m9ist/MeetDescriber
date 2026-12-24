@@ -24,6 +24,7 @@ from typing import Callable, Optional
 import numpy as np
 
 import config
+from app.capture.quality import QualityScorer
 
 OnChunkSaved = Callable[[Path, int], None]
 OnQualityLow = Callable[[int, float], None]
@@ -142,6 +143,9 @@ class AudioCapture:
         self._chunk_index = 0
         self._thread: Optional[threading.Thread] = None
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="quality")
+        # Windows: оценка качества в отдельном процессе, один worker на запись.
+        # На Mac остаётся в пуле потоков выше.
+        self._quality: Optional[QualityScorer] = None
 
         self._rate: int = 0
         self._channels: int = 0
@@ -197,6 +201,8 @@ class AudioCapture:
         # Пул оценки качества создаётся на каждую сессию и живёт не-демон
         # потоками до конца процесса, если его не закрыть.
         self._executor.shutdown(wait=False)
+        if self._quality is not None:
+            self._quality.close()
         return not (thread_stuck or self.lb_stuck)
 
     @property
@@ -241,6 +247,9 @@ class AudioCapture:
         lb_thread: Optional[threading.Thread] = None
         loopback_stream = None
         silence_stream = None
+        # До открытия стримов: запуск процесса в середине записи задержал бы поток
+        # захвата, а к первому чанку worker успевает загрузить модель.
+        self._quality = QualityScorer(self._note_quality)
         mic_stream = None
         try:
             device = self._find_wasapi_loopback(pa, device_index)
@@ -452,6 +461,8 @@ class AudioCapture:
             self._recording = False
             self._loopback_stream = None
             self._mic_stream = None
+            # И здесь, а не только в stop(): захват может кончиться по исключению.
+            self._quality.close()
 
             # lb-reader может стоять внутри loopback_stream.read(): PortAudio
             # блокирует чтение, пока в системе тишина. Закрыть стрим или
@@ -913,7 +924,10 @@ class AudioCapture:
         if self.on_chunk_saved:
             self.on_chunk_saved(path, idx)
 
-        self._executor.submit(_evaluate_quality, path, idx, self._note_quality)
+        if self._quality is not None:
+            self._quality.submit(idx, path)
+        else:
+            self._executor.submit(_evaluate_quality, path, idx, self._note_quality)
 
     def _note_quality(self, idx: int, score: float) -> None:
         """Принимает оценку чанка; зовёт on_quality_low на серии плохих подряд.
@@ -994,7 +1008,8 @@ def _save_wav(path: Path, raw: bytes, rate: int, channels: int, sampwidth: int) 
 
 
 def _evaluate_quality(path: Path, idx: int, callback: Optional[OnQualityLow]) -> None:
-    """Оценивает качество чанка через whisper-tiny. Не бросает исключений."""
+    """Оценивает качество чанка через whisper-tiny в потоке приложения (Mac).
+    Не бросает исключений."""
     try:
         model = _get_quality_model()
         segments, _ = model.transcribe(
@@ -1021,15 +1036,11 @@ _quality_model_lock = threading.Lock()
 
 
 def _get_quality_model():
+    """Модель оценки качества на Mac. На Windows она живёт в quality_worker.py."""
     global _quality_model
     with _quality_model_lock:
         if _quality_model is None:
-            if config.IS_WINDOWS:
-                from faster_whisper import WhisperModel
-                # Принудительно CPU: tiny-модель быстрая, а GPU-контекст делить с основной
-                # моделью из другого потока небезопасно — вызывает hard crash в CUDA runtime.
-                _quality_model = WhisperModel("tiny", device="cpu", compute_type="int8")
-            elif config.IS_MAC:
+            if config.IS_MAC:
                 import mlx_whisper as _mlx
                 # Обёртка: приводим mlx_whisper к интерфейсу faster_whisper (transcribe → segments)
                 _quality_model = _MlxQualityModel(_mlx)

@@ -62,7 +62,7 @@ Single-context: один `GLOSSARY.md` в корне, решения в `docs/ad
 | Путь | Что там | Куда класть новое |
 |---|---|---|
 | `app/main.py` | Точка входа, класс `App`, event loop: ручной на Mac, `mainloop` на Windows | Только связывание частей. Логику — в профильный модуль |
-| `app/capture/` | `AudioCapture`: WASAPI loopback (Win), Core Audio Tap (Mac, `mac_tap.py`), фильтр тишины, drift warning | Всё про захват звука |
+| `app/capture/` | `AudioCapture`: WASAPI loopback (Win), Core Audio Tap (Mac, `mac_tap.py`), фильтр тишины, drift warning; оценка качества чанков — `quality.py` и его worker `quality_worker.py` (Win) | Всё про захват звука |
 | `app/diarization/` | `pyannote_diarizer.py` (тонкий фасад), `diarize_worker.py` (отдельный процесс, CUDA) | Код с PyTorch — только в worker |
 | `app/transcription/` | `backend.py` (factory), GigaAM, faster-whisper, mlx-whisper и их worker'ы | Новый движок — свой backend плюс свой worker, выбор в `backend.py` |
 | `app/processing/` | `pipeline.py` (порядок этапов), `analysis.py`, `followup.py`, `agents.py` (запуск Claude и pi), `worker_control.py` (пауза и остановка ML-процессов) | Этапы обработки. Без tkinter |
@@ -222,7 +222,7 @@ WASAPI отдаёт loopback, только пока в устройство чт
 Чанк сводится и сохраняется в потоке захвата, микрофон в это время не читается, а PortAudio его кадры не держит. Сведение на чистом Python (~0.25 с на чанк) стоило 0.27 с звука на каждом 10-секундном чанке — 2.7% всей записи. Сейчас `_mix_audio` и `_calc_rms` на numpy; время на полном чанке держит `tests/test_audio_capture.py`. Признак возврата проблемы — в `flush:` loopback стабильно длиннее микрофона на десятые доли секунды.
 
 ### Capture: предупреждение о плохом звуке
-Каждый сохранённый чанк оценивает whisper-tiny на CPU (средняя вероятность слова). До 24.12 результат выбрасывался: на `on_quality_low` никто не был подписан. Теперь `AudioCapture._note_quality` зовёт его на `QUALITY_LOW_CHUNKS = 3` чанках подряд с оценкой ниже `QUALITY_LOW_SCORE = 0.40` → toast «⚠ Плохо слышно», не чаще раза в 5 минут. Порог 0.70 из прежнего кода срабатывал бы на 69% чанков обычной встречи. Оценка ловит шум и рвущийся звук, но **не** тихий звук, клиппинг и тишину. Оценка каждого чанка идёт в лог строкой `quality: chunk N score=…` — по ним порог можно перекалибровать.
+Каждый сохранённый чанк оценивает whisper-tiny на CPU (средняя вероятность слова). На Windows — в отдельном процессе, один `quality_worker.py` на запись (`QualityScorer`): оценка в потоке приложения мешала потоку захвата, и тот терял до 0.1 с микрофона на чанк. `submit()` не блокирует: больше `MAX_PENDING = 6` чанков в очереди — новые пропускаются. Обычный чанк оценивается за секунду, трудный — до десятков секунд, поэтому предупреждение может запаздывать. На Mac оценка осталась в пуле потоков. До 24.12 результат выбрасывался: на `on_quality_low` никто не был подписан. Теперь `AudioCapture._note_quality` зовёт его на `QUALITY_LOW_CHUNKS = 3` чанках подряд с оценкой ниже `QUALITY_LOW_SCORE = 0.40` → toast «⚠ Плохо слышно», не чаще раза в 5 минут. Порог 0.70 из прежнего кода срабатывал бы на 69% чанков обычной встречи. Оценка ловит шум и рвущийся звук, но **не** тихий звук, клиппинг и тишину. Оценка каждого чанка идёт в лог строкой `quality: chunk N score=…` — по ним порог можно перекалибровать.
 
 ### Capture: drift warning
 В `_flush_chunk` логируем разницу loopback↔mic. Когда mic короче loopback больше чем на `DRIFT_WARN_THRESHOLD_SEC = 5.0`, срабатывает `on_drift_warning(drift_sec)` → toast «⚠ Микрофон лагает». Обратный случай (короче loopback) — это молчавший системный звук, а не микрофон: только строка в логе. Throttling 60 сек. Симптом: другое приложение держит mic в exclusive mode, USB-драйвер тормозит.
@@ -263,13 +263,13 @@ WASAPI отдаёт loopback, только пока в устройство чт
 - «Закрыть окно» в окне этапа — отмена, а не ошибка: `PipelineCancelledError`, задание остаётся в статусе, с которого его можно продолжить
 - `sqlite3.Row` → всегда конвертировать в `dict()` перед `.get()`
 - Шаблоны промптов — в `prompts.py` (функции `build_analysis_prompt()` / `build_followup_prompt()`)
-- quality-модель (whisper-tiny) на CPU — CUDA context crash из ThreadPoolExecutor
+- quality-модель (whisper-tiny) на CPU: видеокарта во время записи может быть занята обработкой прошлой встречи
 
 ## Модель потоков
 - **Main thread:** Tkinter event loop (Win) / ручной NSApp loop (Mac)
 - **Native host thread:** daemon, читает сообщения Chrome extension
 - **Capture thread:** daemon, audio buffer → WAV chunks
-- **Quality assessment:** ThreadPoolExecutor(2) — только CPU
+- **Quality assessment:** Windows — отдельный процесс `quality_worker.py` и поток `quality-reader`, читающий его ответы; Mac — ThreadPoolExecutor(2). Только CPU
 - **Pipeline:** отдельный background thread, не блокирует UI
 - **macOS:** `App._schedule(fn)` кладёт fn в `SimpleQueue`; main loop дренирует между итерациями — единственный безопасный способ вызова tkinter из PyObjC callbacks
 
