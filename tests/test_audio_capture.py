@@ -140,3 +140,59 @@ def test_no_warning_after_recording_stopped(recording):
     for idx in range(3):
         recording._note_quality(idx, BAD)
     assert recording.warned == []
+
+
+# ── Тихий поток вывода (Windows) ─────────────────────────────────────────────
+
+WASAPI = 2
+DEVICES = [
+    {"index": 0, "hostApi": 0, "name": "Динамики (HyperX Amp Game)",
+     "maxOutputChannels": 2, "defaultSampleRate": 44100.0},          # тот же выход, но MME
+    {"index": 1, "hostApi": WASAPI, "name": "Наушники гарнитуры (HyperX Amp Chat)",
+     "maxOutputChannels": 2, "defaultSampleRate": 16000.0},
+    {"index": 2, "hostApi": WASAPI, "name": "Динамики (HyperX Amp Game)",
+     "maxOutputChannels": 2, "defaultSampleRate": 48000.0},
+    {"index": 3, "hostApi": WASAPI, "name": "Динамики (HyperX Amp Game) [Loopback]",
+     "maxOutputChannels": 0, "maxInputChannels": 2, "defaultSampleRate": 48000.0},
+]
+
+
+class FakePortAudio:
+    def __init__(self, fail: bool = False) -> None:
+        self.fail = fail
+        self.opened = None
+
+    def get_device_count(self) -> int:
+        return len(DEVICES)
+
+    def get_device_info_by_index(self, i: int) -> dict:
+        return DEVICES[i]
+
+    def open(self, **kwargs):
+        if self.fail:
+            raise OSError("устройство занято")
+        self.opened = kwargs
+        return "stream"
+
+
+def test_silence_plays_into_the_output_whose_loopback_is_recorded(tmp_path):
+    pyaudio = pytest.importorskip("pyaudiowpatch")
+    pa = FakePortAudio()
+
+    stream = AudioCapture(session_dir=tmp_path)._open_silence_stream(pa, DEVICES[3])
+
+    assert stream == "stream"
+    assert pa.opened["output_device_index"] == 2    # WASAPI-выход с тем же именем
+    assert pa.opened["rate"] == 48000               # shared-режим берёт только родную частоту
+    data, flag = pa.opened["stream_callback"](None, 480, None, None)
+    assert data == bytes(480 * 2 * 2)               # 480 кадров стерео int16 — одни нули
+    assert flag == pyaudio.paContinue
+
+
+def test_recording_goes_on_when_silence_stream_does_not_open(tmp_path):
+    pytest.importorskip("pyaudiowpatch")
+
+    stream = AudioCapture(session_dir=tmp_path)._open_silence_stream(
+        FakePortAudio(fail=True), DEVICES[3])
+
+    assert stream is None

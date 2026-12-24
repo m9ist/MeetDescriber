@@ -32,7 +32,7 @@ OnAudioStopped = Callable[[], None]
 OnError = Callable[[Exception], None]
 
 # Порог дрейфа mic↔loopback (сек), после которого пользователю показываем алерт.
-# В норме diff ~ 0.2-0.3 сек; при mic-stuck — 50-120 сек.
+# В норме diff — сотые доли секунды; при mic-stuck — 50-120 сек.
 DRIFT_WARN_THRESHOLD_SEC = 5.0
 DRIFT_WARN_COOLDOWN_SEC = 60.0   # throttling, чтобы не спамить
 # Не чаще одного предупреждения о плохом звуке за это время: плохой звук длится
@@ -240,6 +240,7 @@ class AudioCapture:
         pa = pyaudio.PyAudio()
         lb_thread: Optional[threading.Thread] = None
         loopback_stream = None
+        silence_stream = None
         mic_stream = None
         try:
             device = self._find_wasapi_loopback(pa, device_index)
@@ -261,6 +262,7 @@ class AudioCapture:
                 frames_per_buffer=frames_per_read,
             )
             self._loopback_stream = loopback_stream
+            silence_stream = self._open_silence_stream(pa, device)
 
             # Loopback и mic пишутся в отдельные сырые буферы независимо.
             # Микс происходит только при сохранении чанка — никакой синхронизации фреймов.
@@ -279,8 +281,12 @@ class AudioCapture:
                             # Если read заблокировался дольше ожидаемого — системный звук
                             # не поступал. Вставляем тишину чтобы сохранить выравнивание
                             # lb_raw по стенному времени с mc_raw.
+                            # Только без тихого потока: с ним loopback идёт непрерывно,
+                            # и задержавшийся read — это джиттер, данные придут следом.
+                            # Тишина поверх них удлиняла loopback (замер 24.12: +0.77 с
+                            # на 23 с записи) и сдвигала системный звук относительно mic.
                             silence_sec = elapsed - frame_period
-                            if silence_sec > frame_period:
+                            if silence_stream is None and silence_sec > frame_period:
                                 silence_frames = int(silence_sec * self._rate)
                                 lb_raw.extend(bytes(silence_frames * self._channels * 2))
                             lb_raw.extend(data)
@@ -349,7 +355,15 @@ class AudioCapture:
                     # Алерт: mic отстаёт от loopback >5 сек → значит mic блокировался
                     # дольше нормы (другая программа держит mic exclusive / USB lag).
                     # Throttling: не чаще раза в 60 сек на сессию.
-                    if abs(diff_sec) > DRIFT_WARN_THRESHOLD_SEC and self.on_drift_warning:
+                    if diff_sec < -DRIFT_WARN_THRESHOLD_SEC:
+                        # Короче оказался loopback, а не mic: системный звук не
+                        # поступал (read() стоял в тишине — тихий поток не открылся).
+                        # Микрофон тут ни при чём; раньше и на это показывался toast
+                        # «Микрофон лагает» — 14 ложных из 25 за осень 2026.
+                        log.info("loopback короче mic на %.1f с (lb=%d, mc=%d frames) — "
+                                 "системный звук не поступал",
+                                 -diff_sec, lb_frames_raw, mc_frames_raw)
+                    elif diff_sec > DRIFT_WARN_THRESHOLD_SEC and self.on_drift_warning:
                         _now = time.monotonic()
                         if _now - self._last_drift_warn_t > DRIFT_WARN_COOLDOWN_SEC:
                             self._last_drift_warn_t = _now
@@ -458,7 +472,9 @@ class AudioCapture:
                           "loopback-стрим и не терминируем PortAudio",
                           LB_READER_JOIN_TIMEOUT_SEC)
 
-            for s in (mic_stream, None if lb_stuck else loopback_stream):
+            # Тихий поток закрываем после ожидания reader'а: пока он играет, read()
+            # не блокируется, и reader выходит сразу.
+            for s in (mic_stream, None if lb_stuck else loopback_stream, silence_stream):
                 if s is not None:
                     try:
                         s.stop_stream()
@@ -467,6 +483,51 @@ class AudioCapture:
                         pass
             if not lb_stuck:
                 pa.terminate()
+
+    def _open_silence_stream(self, pa, loopback_dev: dict):
+        """Играет тишину в устройство, чей loopback пишем. Возвращает стрим или None.
+
+        WASAPI отдаёт loopback, только пока в устройство что-то играет: в тишине
+        read() стоит до первого звука. Из-за этого lb-reader не выходил при
+        остановке записи (26 остановок из 94 за осень 2026 — 5 с ожидания и
+        утёкший стрим), а чанк без единого кадра loopback выглядел как отставший
+        микрофон. Пока играет тишина, loopback идёт непрерывно. Замер 24.12 на
+        свободном выходе HyperX Amp: без потока за 4 с read() не вернулся ни разу,
+        с потоком — 4.00 с данных, reader вышел сразу.
+        """
+        import logging
+        import pyaudiowpatch as pyaudio
+
+        log = logging.getLogger(__name__)
+        try:
+            # Имя loopback-устройства — имя выхода плюс « [Loopback]».
+            out_dev = next(
+                d for d in (pa.get_device_info_by_index(i)
+                            for i in range(pa.get_device_count()))
+                if d["hostApi"] == loopback_dev["hostApi"]
+                and d.get("maxOutputChannels", 0) > 0
+                and d["name"] in loopback_dev["name"]
+            )
+            channels = min(int(out_dev["maxOutputChannels"]), 2)
+
+            def _silence(in_data, frame_count, time_info, status):
+                return bytes(frame_count * channels * 2), pyaudio.paContinue
+
+            stream = pa.open(
+                format=pyaudio.paInt16,
+                channels=channels,
+                rate=int(out_dev["defaultSampleRate"]),
+                output=True,
+                output_device_index=int(out_dev["index"]),
+                stream_callback=_silence,
+            )
+            log.info("silence stream opened: %s", out_dev["name"])
+            return stream
+        except Exception:
+            # Запись идёт и без него — так было всегда, просто с блокировкой в тишине.
+            log.warning("тихий поток вывода не открылся — loopback будет вставать в тишине",
+                        exc_info=True)
+            return None
 
     def _find_default_mic(self, pa) -> Optional[dict]:
         import pyaudiowpatch as pyaudio
