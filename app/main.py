@@ -32,10 +32,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-if sys.platform == "win32":
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
-    sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
-
 import config
 
 _LOG_PATH = config.ROOT_DIR / "app.log"
@@ -138,6 +134,10 @@ def _init_process() -> None:
     """
     global _fault_log
 
+    if sys.platform == "win32":
+        sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+        sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
+
     _rotate_if_big(_LOG_PATH)
     _rotate_if_big(config.ROOT_DIR / "app.err.log")  # stderr от лончера
 
@@ -165,10 +165,8 @@ def _init_process() -> None:
     )
     log.info("=== app start ===")  # первая запись сразу при старте
 
-    # Подавляем DEBUG-спам от numba/httpcore — захламляет лог. faster_whisper —
-    # это оценка качества чанков: две-три строки на каждый чанк записи, половина
-    # всего app.log.
-    for noisy in ("numba", "httpcore", "httpx", "urllib3", "faster_whisper"):
+    # Подавляем DEBUG-спам от numba/httpcore — захламляет лог
+    for noisy in ("numba", "httpcore", "httpx", "urllib3"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
     atexit.register(lambda: log.warning("=== app exit (atexit) pid=%s ===", os.getpid()))

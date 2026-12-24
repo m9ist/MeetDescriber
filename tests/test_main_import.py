@@ -6,11 +6,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 PROBE = """
-import faulthandler, logging, threading
+import faulthandler, logging, sys, threading
 import app.main
 print(len(logging.getLogger().handlers),
       faulthandler.is_enabled(),
-      threading.excepthook is threading.__excepthook__)
+      threading.excepthook is threading.__excepthook__,
+      sys.stdout is sys.__stdout__ and sys.stderr is sys.__stderr__)
 """
 
 
@@ -24,4 +25,4 @@ def test_import_does_not_open_log_or_hook_the_process():
         capture_output=True, text=True, timeout=120,
     )
     assert result.returncode == 0, result.stderr
-    assert result.stdout.split() == ["0", "False", "True"]
+    assert result.stdout.split() == ["0", "False", "True", "True"]
