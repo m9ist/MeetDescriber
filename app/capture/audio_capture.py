@@ -400,7 +400,7 @@ class AudioCapture:
                     "В системе нет микрофона — пишется только звук собеседников.",
                 )
 
-            frames_buffered = 0    # по числу mic-фреймов (определяет длительность)
+            frames_buffered = 0    # кадры текущего чанка в частоте loopback
 
             def _flush_chunk():
                 """Смешивает накопленные lb_raw + mc_raw и сохраняет чанк."""
@@ -481,7 +481,11 @@ class AudioCapture:
                             mc_data, 2, mic_channels, mic_rate, self._rate, mic_resample_state
                         )
                     mc_raw.extend(mc_data)
-                    frames_buffered += frames_per_read
+                    # Кадры после ресемплинга, а не прочитанные: порог чанка задан в
+                    # частоте loopback. Со счётом по frames_per_read чанк длился
+                    # CHUNK_DURATION_SEC × частота loopback / частота микрофона —
+                    # 10 с вместо 30 на HyperX (16 и 48 кГц) и 30 с при равных частотах.
+                    frames_buffered += len(mc_data) // (2 * mic_channels)
 
                     if self.on_audio_frame:
                         lb_peek_size = frames_per_read * self._channels * 2

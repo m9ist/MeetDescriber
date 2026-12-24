@@ -40,9 +40,10 @@ class FakeStream:
                 навёрстывается, как у настоящего устройства
     """
 
-    def __init__(self, channels: int, released: threading.Event, dies_at=None,
+    def __init__(self, channels: int, rate: int, released: threading.Event, dies_at=None,
                  hangs_at=None, stalls_at=None, stall_sec: float = 0.0) -> None:
         self._channels = channels
+        self._rate = rate
         self._released = released
         self._dies_at, self._hangs_at = dies_at, hangs_at
         self._stalls_at, self._stall_sec = stalls_at, stall_sec
@@ -60,7 +61,7 @@ class FakeStream:
             self._next = now
         if self._reads == self._stalls_at:
             self._next = now + self._stall_sec
-        self._next += frames / RATE
+        self._next += frames / self._rate
         if self._next > now:
             time.sleep(self._next - now)
         return LOUD * frames * self._channels
@@ -76,7 +77,8 @@ class FakePortAudio:
     def __init__(self, setup: dict, released: threading.Event) -> None:
         self._setup = setup
         self._released = released
-        self._devices = [OUT, LOOPBACK] + ([MIC] if setup.get("mic", True) else [])
+        mic = {**MIC, "defaultSampleRate": float(setup.get("mic_rate", RATE))}
+        self._devices = [OUT, LOOPBACK] + ([mic] if setup.get("mic", True) else [])
 
     def get_device_count(self) -> int:
         return len(self._devices)
@@ -92,12 +94,15 @@ class FakePortAudio:
         if kwargs.get("output"):
             if self._setup.get("silence_fails"):
                 raise OSError("выход занят")
-            return FakeStream(kwargs["channels"], self._released)
+            return FakeStream(kwargs["channels"], kwargs["rate"], self._released)
         if kwargs["input_device_index"] == MIC["index"]:
-            if self._setup.get("mic_fails"):
-                raise OSError("микрофон занят")
-            return FakeStream(kwargs["channels"], self._released, **self._setup.get("mic_stream", {}))
-        return FakeStream(kwargs["channels"], self._released, **self._setup.get("loopback", {}))
+            # Как WASAPI в shared-режиме: устройство открывается только на родной частоте.
+            if self._setup.get("mic_fails") or kwargs["rate"] != self._setup.get("mic_rate", RATE):
+                raise OSError("микрофон не открылся")
+            return FakeStream(kwargs["channels"], kwargs["rate"], self._released,
+                              **self._setup.get("mic_stream", {}))
+        return FakeStream(kwargs["channels"], kwargs["rate"], self._released,
+                          **self._setup.get("loopback", {}))
 
     def terminate(self) -> None:
         pass
@@ -146,7 +151,8 @@ def record(tmp_path, monkeypatch):
         time.sleep(seconds)
         cap.stop()
         chunks = sorted(tmp_path.glob("chunk_*.wav"))
-        result.saved_sec = sum(wave.open(str(f)).getnframes() for f in chunks) / RATE
+        result.chunk_secs = [wave.open(str(f)).getnframes() / RATE for f in chunks]
+        result.saved_sec = sum(result.chunk_secs)
         result.chunks = len(chunks)
         result.scorer = cap._quality
         return result
@@ -171,6 +177,16 @@ def test_frame_format_is_announced_before_the_first_frame(record):
     assert result.events[0] == ("format", RATE, 2)
     assert result.events.count(("format", RATE, 2)) == 1
     assert "frame" in result.events
+
+
+def test_chunk_length_does_not_depend_on_the_mic_sample_rate(record):
+    # Микрофон на 48 кГц при выходе на 16 кГц — гарнитура, на которой чанк годами
+    # выходил втрое короче заданного: кадры считались до ресемплинга.
+    result = record(1.3, mic_rate=48000)
+
+    assert result.mic_problems == []
+    assert result.chunk_secs[0] == pytest.approx(CHUNK_SEC, abs=0.05)
+    assert result.chunk_secs[1] == pytest.approx(CHUNK_SEC, abs=0.05)
 
 
 def test_saved_chunks_go_to_quality_scoring(record):
