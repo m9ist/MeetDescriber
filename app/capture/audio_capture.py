@@ -293,7 +293,9 @@ class AudioCapture:
             if mic_dev is not None:
                 mic_channels = min(int(mic_dev["maxInputChannels"]), 2)
                 mic_rate_native = int(mic_dev.get("defaultSampleRate", self._rate))
-                for try_rate in (self._rate, mic_rate_native):
+                # Сначала частота loopback (тогда не нужен ресемплинг), потом родная.
+                try_rates = list(dict.fromkeys((self._rate, mic_rate_native)))
+                for try_rate in try_rates:
                     try:
                         mic_stream = pa.open(
                             format=pyaudio.paInt16,
@@ -308,7 +310,14 @@ class AudioCapture:
                         log.info("mic stream opened: %s (%dch @ %dHz)", mic_dev["name"], mic_channels, mic_rate)
                         break
                     except Exception as e:
-                        log.warning("mic open failed at %dHz: %s", try_rate, e)
+                        # Отказ на частоте loopback — норма: WASAPI в shared-режиме
+                        # открывает микрофон только на его родной частоте (16000 против
+                        # 48000 у HyperX — на каждой записи). Тревога — когда не
+                        # подошла и последняя.
+                        if try_rate == try_rates[-1]:
+                            log.warning("mic open failed at %dHz", try_rate, exc_info=True)
+                        else:
+                            log.debug("mic open failed at %dHz: %s", try_rate, e)
                         mic_stream = None
 
             mc_raw = bytearray()   # сырые байты mic за текущий чанк
