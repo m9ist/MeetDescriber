@@ -215,3 +215,12 @@ def test_lagging_mic_warns_about_the_mic(record):
     assert len(result.drift_warnings) == 1
     assert result.drift_warnings[0] > THRESHOLD_SEC
     assert result.loopback_problems == []
+
+
+def test_sound_returning_after_silence_is_not_taken_for_a_lagging_mic(record):
+    # Тихий поток не открылся, в системе тишина больше секунды, потом звук вернулся.
+    # Тишину за весь простой нельзя вставлять в текущий чанк: он короче простоя.
+    result = record(2.2, silence_fails=True, loopback={"stalls_at": 5, "stall_sec": 1.2})
+
+    assert result.drift_warnings == []
+    assert result.loopback_problems == []

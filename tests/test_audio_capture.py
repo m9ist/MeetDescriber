@@ -158,15 +158,16 @@ DEVICES = [
 
 
 class FakePortAudio:
-    def __init__(self, fail: bool = False) -> None:
+    def __init__(self, fail: bool = False, devices: list = DEVICES) -> None:
         self.fail = fail
+        self.devices = devices
         self.opened = None
 
     def get_device_count(self) -> int:
-        return len(DEVICES)
+        return len(self.devices)
 
     def get_device_info_by_index(self, i: int) -> dict:
-        return DEVICES[i]
+        return self.devices[i]
 
     def open(self, **kwargs):
         if self.fail:
@@ -187,6 +188,24 @@ def test_silence_plays_into_the_output_whose_loopback_is_recorded(tmp_path):
     data, flag = pa.opened["stream_callback"](None, 480, None, None)
     assert data == bytes(480 * 2 * 2)               # 480 кадров стерео int16 — одни нули
     assert flag == pyaudio.paContinue
+
+
+def test_silence_does_not_go_to_an_output_with_a_similar_name(tmp_path):
+    pytest.importorskip("pyaudiowpatch")
+    # Два одинаковых устройства: Windows даёт второму приставку «2- ».
+    devices = [
+        {"index": 0, "hostApi": WASAPI, "name": "Динамики (HyperX Amp Game)",
+         "maxOutputChannels": 2, "defaultSampleRate": 48000.0},
+        {"index": 1, "hostApi": WASAPI, "name": "2- Динамики (HyperX Amp Game)",
+         "maxOutputChannels": 2, "defaultSampleRate": 48000.0},
+        {"index": 2, "hostApi": WASAPI, "name": "2- Динамики (HyperX Amp Game) [Loopback]",
+         "maxOutputChannels": 0, "maxInputChannels": 2, "defaultSampleRate": 48000.0},
+    ]
+    pa = FakePortAudio(devices=devices)
+
+    AudioCapture(session_dir=tmp_path)._open_silence_stream(pa, devices[2])
+
+    assert pa.opened["output_device_index"] == 1
 
 
 def test_recording_goes_on_when_silence_stream_does_not_open(tmp_path):

@@ -299,6 +299,9 @@ class AudioCapture:
             # Микс происходит только при сохранении чанка — никакой синхронизации фреймов.
             lb_raw = bytearray()
             lb_lock = threading.Lock()
+            # Заводятся до старта reader'а: он сверяется с ними при вставке тишины.
+            mc_raw = bytearray()   # сырые байты mic за текущий чанк
+            mic_channels = self._channels
 
             def _lb_reader():
                 import time
@@ -319,6 +322,17 @@ class AudioCapture:
                             silence_sec = elapsed - frame_period
                             if silence_stream is None and silence_sec > frame_period:
                                 silence_frames = int(silence_sec * self._rate)
+                                if mic_stream is not None:
+                                    # Не больше, чем loopback отстал от микрофона в
+                                    # этом чанке. Простой мог начаться в прошлых
+                                    # чанках, а они уже сохранены: вся его длина здесь
+                                    # вытесняла вернувшийся звук за обрезку по длине
+                                    # mic и давала ложный «Микрофон лагает». И джиттер
+                                    # чтения под играющим звуком тишиной не становится
+                                    # (в логе 24.12 — лишние 0.4–0.8 с на чанк).
+                                    behind = (len(mc_raw) // (2 * mic_channels)
+                                              - len(lb_raw) // (2 * self._channels))
+                                    silence_frames = max(0, min(silence_frames, behind))
                                 lb_raw.extend(bytes(silence_frames * self._channels * 2))
                             lb_raw.extend(data)
                     except OSError:
@@ -336,8 +350,6 @@ class AudioCapture:
             lb_thread.start()
 
             # Microphone
-            mic_stream = None
-            mic_channels = self._channels
             mic_rate = self._rate
             mic_resample_state = None
 
@@ -383,7 +395,6 @@ class AudioCapture:
                     "В системе нет микрофона — пишется только звук собеседников.",
                 )
 
-            mc_raw = bytearray()   # сырые байты mic за текущий чанк
             frames_buffered = 0    # по числу mic-фреймов (определяет длительность)
 
             def _flush_chunk():
@@ -560,13 +571,16 @@ class AudioCapture:
 
         log = logging.getLogger(__name__)
         try:
-            # Имя loopback-устройства — имя выхода плюс « [Loopback]».
+            # Имя loopback-устройства — имя выхода плюс « [Loopback]». Сравниваем
+            # целиком: по подстроке «Динамики (X)» находился и в «Динамики (X Y)
+            # [Loopback]», тишина играла не туда, и loopback вставал без единой
+            # строки в лог.
             out_dev = next(
                 d for d in (pa.get_device_info_by_index(i)
                             for i in range(pa.get_device_count()))
                 if d["hostApi"] == loopback_dev["hostApi"]
                 and d.get("maxOutputChannels", 0) > 0
-                and d["name"] in loopback_dev["name"]
+                and d["name"] + " [Loopback]" == loopback_dev["name"]
             )
             channels = min(int(out_dev["maxOutputChannels"]), 2)
 
